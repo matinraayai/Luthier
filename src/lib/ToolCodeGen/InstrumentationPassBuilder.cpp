@@ -39,6 +39,7 @@
 #include "luthier/ToolCodeGen/StateValueArraySpecs.h"
 #include "luthier/ToolCodeGen/TargetModulePatcherPass.h"
 #include "luthier/ToolCodeGen/TraceFunctionTranslationAnalysis.h"
+#include "luthier/ToolCodeGen/DebugInfoPass.h"
 
 #include <AMDGPU.h>
 #include <AMDGPUAsmPrinter.h>
