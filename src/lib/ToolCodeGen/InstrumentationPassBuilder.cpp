@@ -22,6 +22,7 @@
 #include "luthier/ToolCodeGen/InstrumentationPassBuilder.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/ToolCodeGen/CodeDiscoveryPass.h"
+#include "luthier/ToolCodeGen/DebugInfoPass.h"
 #include "luthier/ToolCodeGen/IPPredicatedCFG.h"
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InjectedPayloadAndInstPointAnalysis.h"
@@ -30,6 +31,7 @@
 #include "luthier/ToolCodeGen/InjectedPayloadSideEffectsAnalysis.h"
 #include "luthier/ToolCodeGen/InstructionTracesAnalysis.h"
 #include "luthier/ToolCodeGen/IntrinsicMIRLoweringPass.h"
+#include "luthier/ToolCodeGen/MachineInstrTraceAddressAnalysis.h"
 #include "luthier/ToolCodeGen/ProcessIntrinsicsAtIRLevelPass.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
@@ -39,7 +41,6 @@
 #include "luthier/ToolCodeGen/StateValueArraySpecs.h"
 #include "luthier/ToolCodeGen/TargetModulePatcherPass.h"
 #include "luthier/ToolCodeGen/TraceFunctionTranslationAnalysis.h"
-#include "luthier/ToolCodeGen/DebugInfoPass.h"
 
 #include <AMDGPU.h>
 #include <AMDGPUAsmPrinter.h>
