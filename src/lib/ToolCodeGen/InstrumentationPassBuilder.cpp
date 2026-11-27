@@ -33,7 +33,7 @@
 #include "luthier/ToolCodeGen/ProcessIntrinsicsAtIRLevelPass.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
-#include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
+// #include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
 #include "luthier/ToolCodeGen/SVAPhysVGPRPinPass.h"
 #include "luthier/ToolCodeGen/SVStorageAndLoadLocations.h"
 #include "luthier/ToolCodeGen/StateValueArraySpecs.h"
@@ -1503,12 +1503,12 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
   /// instrumentation module is not merged in until \c TargetModulePatcherPass
   /// ), and the PC-usage patching below has to see the final instruction
   /// layout.
-  {
-    llvm::Error RebaseErr = llvm::Error::success();
-    PPM.addPass(RebaseAppScratchAccessesPass(RebaseErr));
-    if (RebaseErr)
-      return RebaseErr;
-  }
+  // {
+  //   llvm::Error RebaseErr = llvm::Error::success();
+  //   PPM.addPass(RebaseAppScratchAccessesPass(RebaseErr));
+  //   if (RebaseErr)
+  //     return RebaseErr;
+  // }
 
   /// Run Patch-PC-Usages runs immediately after the tool's payloads are
   /// created
