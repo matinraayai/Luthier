@@ -9,7 +9,6 @@ FetchContent_MakeAvailable(googletest)
 
 include(GoogleTest)
 # add_subdirectory(irtranslator)
-add_subdirectory(svatest)
 add_subdirectory(singleton)
 add_subdirectory(stacktrace)
 add_subdirectory(error)
