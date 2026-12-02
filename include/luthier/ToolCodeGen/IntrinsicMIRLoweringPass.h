@@ -24,12 +24,8 @@
 #ifndef LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
 #define LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
 #include "luthier/Intrinsic/IntrinsicProcessor.h"
-#include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorsAnalysis.h"
-#include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/SmallVector.h>
-#include <llvm/CodeGen/Register.h>
-#include <llvm/IR/Module.h>
+#include "luthier/ToolCodeGen/Prototype.h"
 #include <llvm/IR/PassManager.h>
 
 namespace llvm {
