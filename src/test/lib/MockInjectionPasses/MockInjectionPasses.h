@@ -42,7 +42,7 @@ llvm::StringRef getMockOpcodeMnemonicOpt();
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtFunctionEntryPass
-    : public llvm::PassInfoMixin<MockInjectAtFunctionEntryPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtFunctionEntryPass> {
 public:
   static llvm::StringRef name() {
     return "luthier-mock-inject-at-function-entry";
@@ -56,7 +56,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtMBBEntryPass
-    : public llvm::PassInfoMixin<MockInjectAtMBBEntryPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtMBBEntryPass> {
 public:
   static llvm::StringRef name() { return "luthier-mock-inject-at-mbb-entry"; }
 
@@ -68,7 +68,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtMBBTerminatorPass
-    : public llvm::PassInfoMixin<MockInjectAtMBBTerminatorPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtMBBTerminatorPass> {
 public:
   static llvm::StringRef name() {
     return "luthier-mock-inject-at-mbb-terminator";
@@ -82,7 +82,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtAllVALUPass
-    : public llvm::PassInfoMixin<MockInjectAtAllVALUPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtAllVALUPass> {
 public:
   static llvm::StringRef name() { return "luthier-mock-inject-at-all-valu"; }
 
@@ -94,7 +94,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtAllScalarPass
-    : public llvm::PassInfoMixin<MockInjectAtAllScalarPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtAllScalarPass> {
 public:
   static llvm::StringRef name() { return "luthier-mock-inject-at-all-scalar"; }
 
@@ -107,7 +107,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtOpcodePass
-    : public llvm::PassInfoMixin<MockInjectAtOpcodePass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtOpcodePass> {
 public:
   static llvm::StringRef name() { return "luthier-mock-inject-at-opcode"; }
 
@@ -121,7 +121,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 class MockInjectAtAllVGPRDefsWithRegArgPass
-    : public llvm::PassInfoMixin<MockInjectAtAllVGPRDefsWithRegArgPass> {
+    : public llvm::RequiredPassInfoMixin<MockInjectAtAllVGPRDefsWithRegArgPass> {
 public:
   static llvm::StringRef name() {
     return "luthier-mock-inject-at-all-vgpr-defs-with-regarg";

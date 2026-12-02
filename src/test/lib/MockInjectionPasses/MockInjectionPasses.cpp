@@ -193,7 +193,7 @@ MockInjectAtAllVALUPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
         TargetMF.getSubtarget<llvm::GCNSubtarget>().getInstrInfo();
     for (llvm::MachineBasicBlock &MBB : TargetMF) {
       for (llvm::MachineInstr &MI : MBB) {
-        if (TII->isVALU(MI))
+        if (llvm::SIInstrInfo::isVALU(MI, /*AllowLDSDMA=*/true))
           llvm::consumeError(
               P.createInjectedPayload(*Hook, MI, IFAM, {}).takeError());
       }

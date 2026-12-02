@@ -33,8 +33,13 @@ set(LUTHIER_TEST_IMODULE_NAMES
         WriteExecGuarded
         RegLogger)
 
+set(_llvm_isystem_flags "")
+foreach (_dir ${LLVM_INCLUDE_DIRS})
+    list(APPEND _llvm_isystem_flags -isystem ${_dir})
+endforeach ()
+
 set(_ir_worker_pipeline
-        "luthier-mark-annotations,luthier-finalize-intrinsics,luthier-substitute-amdgcn-intrinsics")
+        "luthier-mark-annotations,luthier-finalize-intrinsics")
 
 set(_imodule_fixture_outputs "")
 
@@ -51,7 +56,7 @@ foreach (_name ${LUTHIER_TEST_IMODULE_NAMES})
                 -fplugin=$<TARGET_FILE:LuthierToolCXXCompilationPlugin>
                 -include hip/hip_runtime.h
                 -isystem ${CMAKE_SOURCE_DIR}/include
-                -isystem ${LLVM_INCLUDE_DIRS}
+                ${_llvm_isystem_flags}
                 -O2 -emit-llvm -S
                 -o ${_raw} ${_src}
                 DEPENDS ${_src} LuthierToolCXXCompilationPlugin

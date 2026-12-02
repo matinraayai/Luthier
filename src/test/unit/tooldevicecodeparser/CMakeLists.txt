@@ -16,29 +16,24 @@ luthier_create_offload_bundle(EmbeddedBitcodeLoaderTestObject
         DEVICE_OBJECT_LIBRARIES _DEV_TARGETS)
 
 target_link_libraries(EmbeddedBitcodeLoaderTestObject PUBLIC
-        LuthierTooling hip::host gtest)
+        LuthierTooling gtest)
 foreach (_DEVICE_TARGET IN LISTS _DEV_TARGETS)
-    target_link_libraries(${_DEVICE_TARGET} PRIVATE LuthierTooling hip::device)
+    target_link_libraries(${_DEVICE_TARGET} PRIVATE LuthierTooling)
 endforeach ()
 
 # Enable SPIR-V testing if it is available
 target_compile_definitions(EmbeddedBitcodeLoaderTestObject PRIVATE
         $<$<BOOL:${LUTHIER_LLVM_SPIRV_TRANSLATOR_FOUND}>:LUTHIER_HAS_SPIRV_TRANSLATOR>)
 
-set(LLVM_LINK_COMPONENTS
-        AllTargetsInfos
+llvm_map_components_to_libnames(_TEST_LLVM_LIBS
         AllTargetsCodeGens
         AllTargetsDescs
-        AllTargetsAsmParsers
-        AMDGPUUtils
-        BitReader
+        AllTargetsInfos
         Core
-        Passes
         Support
-        Target
         TargetParser)
 
-add_llvm_executable(ToolDeviceCodeParserLoaderTest
+add_executable(ToolDeviceCodeParserLoaderTest
         $<TARGET_OBJECTS:EmbeddedBitcodeLoaderTestObject>)
 
 target_include_directories(ToolDeviceCodeParserLoaderTest PRIVATE
@@ -46,6 +41,7 @@ target_include_directories(ToolDeviceCodeParserLoaderTest PRIVATE
         ${LLVM_INCLUDE_DIRS})
 
 target_link_libraries(ToolDeviceCodeParserLoaderTest PRIVATE
-        gtest gtest_main LuthierTooling hip::host ${CMAKE_DL_LIBS})
+        gtest gtest_main LuthierTooling hip::host ${_TEST_LLVM_LIBS}
+        ${CMAKE_DL_LIBS})
 
 gtest_discover_tests(ToolDeviceCodeParserLoaderTest)

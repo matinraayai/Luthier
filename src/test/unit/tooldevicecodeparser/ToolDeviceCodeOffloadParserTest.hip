@@ -103,9 +103,7 @@ llvm::Error EmbeddedBitcodeLoaderTestTool::loadAndVerify(
   /// Resolve one host shadow handle to its device symbol name, and
   /// confirm the symbol exists in the loaded module.
   auto checkHandle = [&](auto *Handle) -> llvm::Error {
-    auto NameOrErr = this->lookupHandleName(Handle);
-    LUTHIER_RETURN_ON_ERROR(NameOrErr.takeError());
-    llvm::StringRef Name = *NameOrErr;
+    llvm::StringRef Name = this->lookupHandleName(Handle);
     if (!M->getNamedValue(Name)) {
       return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
           "Device symbol {0} is not present in the module.", Name));
