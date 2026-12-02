@@ -2473,8 +2473,6 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
 static std::optional<llvm::AMDGPUFunctionArgInfo::PreloadedValue>
 preloadedValueForSVA(ScalarValueArgument SA) {
   switch (SA) {
-  case WAVEFRONT_PRIVATE_SEGMENT_BUFFER:
-    return llvm::AMDGPUFunctionArgInfo::PRIVATE_SEGMENT_BUFFER;
   case DISPATCH_ID:
     return llvm::AMDGPUFunctionArgInfo::DISPATCH_ID;
   case FLAT_SCRATCH:
@@ -2483,10 +2481,6 @@ preloadedValueForSVA(ScalarValueArgument SA) {
     return llvm::AMDGPUFunctionArgInfo::DISPATCH_PTR;
   case QUEUE_PTR:
     return llvm::AMDGPUFunctionArgInfo::QUEUE_PTR;
-  // WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE has no kernarg source: it
-  // is materialized as an immediate by emitCodeToSetupScratch.
-  case WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE:
-    return std::nullopt;
   case WORKGROUP_ID_X:
     return llvm::AMDGPUFunctionArgInfo::WORKGROUP_ID_X;
   case WORKGROUP_ID_Y:
