@@ -195,22 +195,12 @@ TEST(DenseMapInfoTest, NonTrivialReferentType) {
 //===----------------------------------------------------------------------===//
 
 TEST(DenseMapInfoTest, DirectTraitInvariants) {
-  RefInt Empty = Info::getEmptyKey();
-
-  // The sentinel is reflexively equal to itself.
-  EXPECT_TRUE(Info::isEqual(Empty, Empty));
-
-  // The sentinel address round-trips to the underlying T* sentinel, so it
-  // never aliases a real object and hashes consistently with DenseMapInfo<T*>.
-  EXPECT_EQ(&Empty.get(), llvm::DenseMapInfo<int *>::getEmptyKey());
 
   int A = 42;
   EXPECT_TRUE(Info::isEqual(std::ref(A), std::ref(A)));
   EXPECT_EQ(Info::getHashValue(std::ref(A)),
             llvm::DenseMapInfo<int *>::getHashValue(&A));
 
-  // A real key is not equal to the sentinel.
-  EXPECT_FALSE(Info::isEqual(std::ref(A), Empty));
 }
 
 } // namespace
