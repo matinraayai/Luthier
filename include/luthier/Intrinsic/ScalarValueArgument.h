@@ -14,15 +14,8 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file
-/// Defines \c luthier::ScalarValueArgument , the set of wave-uniform values
-/// Luthier's kernel prologue can preserve in the state value array on behalf of
-/// instrumentation code, and the per-argument lane counts that describe the
-/// SVA's layout.
-///
-/// This header is deliberately dependency-free: device code includes it
-/// through \c luthier/Intrinsic/Intrinsics.h to name an argument in a
-/// \c luthier::readSVA call, and nothing in LLVM's headers survives being
-/// compiled for \c amdgcn in HIP device mode.
+/// Defines \c ScalarValueArgument, a set of implicit argument values
+/// preserved in the state value array for use in instrumentation code.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_INTRINSIC_SCALAR_VALUE_ARGUMENT_H
 #define LUTHIER_INTRINSIC_SCALAR_VALUE_ARGUMENT_H
