@@ -13,9 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-/// \file IntrinsicMIRLoweringPass.h
-/// Describes the Intrinsic MIR Lowering Pass, in charge of converting inline
-/// assembly placeholder instructions with a sequence of Machine Instructions.
+/// \file
+/// Describes the Intrinsic MIR Lowering Pass, in charge of:
+/// - Discovering inline assembly placeholder instructions of Luthier intrinsics
+/// and replacing them with the appropriate sequence of machine instructions.
+/// - Lowering \c readReg and \c writeReg intrinsics inside injected payloads.
+/// - Emitting setup and teardown instructions of implicit args from/to the
+/// SVA WWM register.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
 #define LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
