@@ -98,8 +98,6 @@ template <typename T, typename = std::enable_if_t<
                           detail::is_amdgpu_register_compatible_v<T>>>
 LUTHIER_INTRINSIC_ANNOTATE void writeReg(llvm::MCRegister Reg, T Val);
 
-LUTHIER_INTRINSIC_ANNOTATE void writeExec(uint64_t Val);
-
 /// \brief Intrinsic to invalidate the scalar instruction cache
 /// \details Lowers to a single \c s_icache_inv. Needed wherever a wave is
 /// about to branch to code that was loaded after the wave started — the CU's
@@ -109,12 +107,6 @@ LUTHIER_INTRINSIC_ANNOTATE void writeExec(uint64_t Val);
 /// and it only invalidates the issuing CU's cache: every wave that intends to
 /// branch to freshly-loaded code has to issue its own.
 LUTHIER_INTRINSIC_ANNOTATE void sICacheInv();
-
-template <typename T,
-          typename = std::enable_if_t<
-              std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t> ||
-              std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>>>
-LUTHIER_INTRINSIC_ANNOTATE T sAtomicAdd(T *Address, T Value);
 
 /// \brief Intrinsic to read a scalar value argument out of the state value
 /// array
