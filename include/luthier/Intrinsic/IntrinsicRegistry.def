@@ -27,12 +27,6 @@
 #define REGISTER_INTRINSIC(NAME, IR_PROCESSOR, MIR_PROCESSOR)
 #endif
 
-REGISTER_INTRINSIC("luthier::writeExec",
-                   writeExecIRProcessor,
-                   writeExecMIRProcessor)
-REGISTER_INTRINSIC("luthier::sAtomicAdd",
-                   sAtomicAddIRProcessor,
-                   sAtomicAddMIRProcessor)
 REGISTER_INTRINSIC("luthier::sICacheInv",
                    sICacheInvIRProcessor,
                    sICacheInvMIRProcessor)

@@ -2,9 +2,6 @@ add_library(LuthierIntrinsic OBJECT
         ReadReg.cpp
         ReadSVA.cpp
         WriteReg.cpp
-        WriteExec.cpp
-        ImplicitArgPtr.cpp
-        SAtomicAdd.cpp
         SICacheInv.cpp
 )
 
