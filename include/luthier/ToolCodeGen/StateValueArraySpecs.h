@@ -15,9 +15,9 @@
 //===----------------------------------------------------------------------===//
 /// \file
 /// Defines the \c StateValueArraySpecs class describing the SVA lane layout
-/// used across all functions of the instrumentation module, and the
-/// \c StateValueArraySpecsAnalysis that computes it by walking the IR of the
-/// instrumentation module for uses of \c luthier::readSVA .
+/// used across all functions inside an instrumentation module, and the
+/// associated \c StateValueArraySpecsAnalysis that computes it given an
+/// instrumentation module.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOL_CODE_GEN_STATE_VALUE_ARRAY_SPECS_H
 #define LUTHIER_TOOL_CODE_GEN_STATE_VALUE_ARRAY_SPECS_H
