@@ -64,7 +64,7 @@ namespace {
 /// if there is no such def or there is more than one.
 llvm::Register firstVGPRDef(const llvm::MachineInstr &MI,
                             const llvm::MachineRegisterInfo &MRI,
-                            const llvm::SIRegisterInfo &TRI) {
+                            const llvm::TargetRegisterInfo &TRI) {
   llvm::Register Found;
   for (const llvm::MachineOperand &MO : MI.operands()) {
     if (!MO.isReg() || !MO.isDef())
@@ -260,8 +260,8 @@ MockInjectAtAllVGPRDefsWithRegArgPass::run(Prototype &P,
           .getManager();
   P.forEachTargetMF(PAM, [&](llvm::MachineFunction &TargetMF) {
     const auto &MRI = TargetMF.getRegInfo();
-    const auto &TRI = *static_cast<const llvm::SIRegisterInfo *>(
-        TargetMF.getSubtarget<llvm::GCNSubtarget>().getRegisterInfo());
+    const llvm::TargetRegisterInfo &TRI =
+        *TargetMF.getSubtarget().getRegisterInfo();
     for (llvm::MachineBasicBlock &MBB : TargetMF) {
       for (llvm::MachineInstr &MI : MBB) {
         llvm::Register VGPR = firstVGPRDef(MI, MRI, TRI);

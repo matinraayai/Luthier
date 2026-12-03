@@ -44,6 +44,7 @@ add_llvm_tool(luthier-llc
         DEPENDS
         intrinsics_gen
         SUPPORT_PLUGINS
+        DISABLE_LLVM_LINK_LLVM_DYLIB
 )
 
 target_include_directories(luthier-llc PRIVATE ${LLVM_INCLUDE_DIRS} "${CMAKE_SOURCE_DIR}/include")
