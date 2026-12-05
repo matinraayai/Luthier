@@ -33,28 +33,37 @@ namespace luthier {
 
 class StateValueArraySpecsAnalysis;
 
+/// \brief Analysis result of \c StateValueArraySpecsAnalysis. Describes
+/// the SVA WWM register lane specifications used by all injected payloads of
+/// an instrumentation module.
 class StateValueArraySpecs {
+  /// Lane index for spilling the app SGPR clobbering the stack pointer of
+  /// the injected payload. Always reserved.
   static constexpr uint8_t StackPointerRegSpillLane{0};
 
-  static constexpr uint8_t FramePointerRegSSpillLane{1};
+  /// Lane index for spilling the app SGPR clobbering the frame pointer of
+  /// the injected payload. Always reserved.
+  static constexpr uint8_t FramePointerRegSpillLane{1};
 
-  /// Lo half of the app's \c EXEC mask; the hi half lives in the immediately
-  /// following lane. Unlike the buffer-rsrc / flat-scratch spill lanes these
-  /// are reserved on every target: \c InjectedPayloadPEIPass parks the app's
-  /// \c EXEC here for the duration of any payload that reads or writes
-  /// \c EXEC , or that is marked \c LUTHIER_EXECUTE_SINGLE_LANE_ATTRIBUTE and
-  /// therefore runs with <tt>EXEC = 1</tt>.
-  ///
-  /// NOTE: lane 2 used to hold the instrumentation stack pointer. The
-  /// instrumentation stack now starts at offset zero of the wavefront's
-  /// private segment, so there is no pointer left to store and the lane was
-  /// reclaimed — which matters, because the SVA is exactly saturated on a
-  /// wave32 GFX10 target.
+  /// Starting lane index for spilling the app's \c EXEC mask. Always reserved.
   static constexpr uint8_t ExecMaskSpillLane{2};
 
-  std::optional<uint8_t> BufferRsrcSpillLane{std::nullopt};
+  /// Starting lane index for spilling SGPRs clobbering the instrumentation
+  /// stack V#. Always reserved.
+  static constexpr uint8_t StackBufferRsrcSpillLane{4};
 
+  /// Starting lane index for storing the instrumentation stack V#. Always
+  /// reserved.
+  static constexpr uint8_t StackBufferRsrcStoreLane{8};
+
+  /// Starting lane index for spilling the flat scratch register. Only reserved
+  /// if the target has an absolute flat scratch.
   std::optional<uint8_t> ScratchSpillLane{std::nullopt};
+
+  /// Starting lane index for storing the global scratch base address of the
+  /// current wavefront. Only reserved if the target has an absolute flat
+  /// scratch.
+  std::optional<uint8_t> ScratchStoreLane{std::nullopt};
 
   llvm::DenseMap<ScalarValueArgument, uint8_t> ScalarArguments{};
 
@@ -63,26 +72,32 @@ class StateValueArraySpecs {
 public:
   StateValueArraySpecs() = default;
 
-  [[nodiscard]] constexpr uint8_t getStackPointerRegSpillLane() const {
+  [[nodiscard]] static constexpr uint8_t getStackPointerRegSpillLane() {
     return StackPointerRegSpillLane;
   }
 
-  [[nodiscard]] constexpr uint8_t getFramePointerRegSpillLane() const {
-    return FramePointerRegSSpillLane;
+  [[nodiscard]] static constexpr uint8_t getFramePointerRegSpillLane() {
+    return FramePointerRegSpillLane;
   }
 
-  /// \return the SVA lane holding the lo half of the app's spilled \c EXEC
-  /// mask. The hi half is always the immediately following lane.
-  [[nodiscard]] constexpr uint8_t getExecMaskSpillLane() const {
+  [[nodiscard]] static constexpr uint8_t getExecMaskSpillLane() {
     return ExecMaskSpillLane;
   }
 
-  [[nodiscard]] std::optional<uint8_t> getRsrcBufferSpillLane() const {
-    return BufferRsrcSpillLane;
+  [[nodiscard]] static uint8_t getRsrcBufferSpillLane() {
+    return StackBufferRsrcSpillLane;
+  }
+
+  [[nodiscard]] static uint8_t getBufferRsrcStoreLane() {
+    return StackBufferRsrcStoreLane;
   }
 
   [[nodiscard]] std::optional<uint8_t> getScratchSpillLane() const {
     return ScratchSpillLane;
+  }
+
+  [[nodiscard]] std::optional<uint8_t> getScratchStoreLane() const {
+    return ScratchStoreLane;
   }
 
   using const_argument_lane_iterator =
@@ -111,33 +126,12 @@ public:
 
   static unsigned getArgumentLaneSize(ScalarValueArgument SA);
 
-  /// Return up to \p NumLanes lowest-numbered SVA lanes that are not
-  /// claimed by any of the fixed kernel-prolog slots (lanes 0-3 plus the
-  /// FS / buffer-rsrc region) and not allocated to a scalar-value
-  /// argument. Lanes range over <tt>0 .. WaveSize-1</tt>. Returns fewer
-  /// than \p NumLanes if the SVA is saturated.
-  ///
-  /// Used by \c TargetModulePatcherPass's branch-relaxation fallback: when
-  /// the per-MBB live-in set has no two dead SGPRs available at the
-  /// branch, we spill two app SGPRs into the lowest free SVA lanes around
-  /// the relaxed jump.
-  [[nodiscard]] llvm::SmallVector<uint8_t, 4>
-  findLowestFreeLanes(unsigned NumLanes, unsigned WaveSize) const;
-
   bool invalidate(Prototype &, const llvm::PreservedAnalyses &PA,
                   PrototypeAnalysisManager::Invalidator &);
 };
 
 /// \brief Prototype-level analysis producing the \c StateValueArraySpecs
-/// for the instrumentation module.
-///
-/// \details The analysis walks every IR \c Function of the instrumentation
-/// module, finds \c luthier::readSVA call sites or inline assembly place
-/// holders, aggregates the requested \c ScalarValueArguments, and lays out the
-/// SVA lanes accordingly. When the target module's initial entry point is not a
-/// kernel, every SA is treated as used — the target is being instrumented from
-/// within an already-instrumented kernel, and the SVA has already been set up
-/// to preserve every SA.
+/// used by the instrumentation module.
 class StateValueArraySpecsAnalysis
     : public llvm::AnalysisInfoMixin<StateValueArraySpecsAnalysis> {
   friend llvm::AnalysisInfoMixin<StateValueArraySpecsAnalysis>;
