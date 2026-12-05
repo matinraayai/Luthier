@@ -1539,7 +1539,7 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
                llvm::RequireAnalysisPass<InjectedPayloadSideEffectsAnalysis,
                                          llvm::Function>()));
 
-  PPM.addPass(CodeGenPreparePass());
+  addInstrumentationModulePass(PPM, CodeGenPreparePass());
 
   for (auto &CB : PreInstrumentationCodeGenPassesCallbacks) {
     CB(PPM, Level);

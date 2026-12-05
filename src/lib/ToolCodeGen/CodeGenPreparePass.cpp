@@ -39,17 +39,12 @@
 #define DEBUG_TYPE "luthier-code-gen-prepare"
 
 namespace luthier {
-llvm::PreservedAnalyses CodeGenPreparePass::run(Prototype &Prototype,
-                                                PrototypeAnalysisManager &PAM) {
+llvm::PreservedAnalyses
+CodeGenPreparePass::run(llvm::Module &IModule,
+                        llvm::ModuleAnalysisManager &IMAM) {
 
-  LLVM_DEBUG(luthier::dbgs() << "=== CodeGenPrepare: prototype '"
-                             << Prototype.getName() << "' ===\n");
-
-  llvm::Module &IModule = Prototype.getInstrumentationModule();
-
-  llvm::ModuleAnalysisManager &IMAM =
-      PAM.getResult<IModuleAnalysisManagerPrototypeProxy>(Prototype)
-          .getManager();
+  LLVM_DEBUG(luthier::dbgs() << "=== CodeGenPrepare: module '"
+                             << IModule.getName() << "' ===\n");
 
   const auto &IntrinsicsProcessors =
       IMAM.getResult<IntrinsicsProcessorsAnalysis>(IModule);
