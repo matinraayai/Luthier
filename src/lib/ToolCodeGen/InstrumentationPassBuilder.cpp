@@ -22,6 +22,7 @@
 #include "luthier/ToolCodeGen/InstrumentationPassBuilder.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/ToolCodeGen/CodeDiscoveryPass.h"
+#include "luthier/ToolCodeGen/CodeGenPreparePass.h"
 #include "luthier/ToolCodeGen/IPPredicatedCFG.h"
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InjectedPayloadAndInstPointAnalysis.h"
@@ -30,7 +31,6 @@
 #include "luthier/ToolCodeGen/InjectedPayloadSideEffectsAnalysis.h"
 #include "luthier/ToolCodeGen/InstructionTracesAnalysis.h"
 #include "luthier/ToolCodeGen/IntrinsicMIRLoweringPass.h"
-#include "luthier/ToolCodeGen/ProcessIntrinsicsAtIRLevelPass.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
 // #include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
@@ -1539,7 +1539,7 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
                llvm::RequireAnalysisPass<InjectedPayloadSideEffectsAnalysis,
                                          llvm::Function>()));
 
-  addInstrumentationModulePass(PPM, ProcessIntrinsicsAtIRLevelPass());
+  PPM.addPass(CodeGenPreparePass());
 
   for (auto &CB : PreInstrumentationCodeGenPassesCallbacks) {
     CB(PPM, Level);

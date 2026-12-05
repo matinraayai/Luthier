@@ -1,4 +1,4 @@
-//===-- ProcessIntrinsicsAtIRLevelPass.cpp --------------------------------===//
+//===-- CodeGenPreparePass.cpp --------------------------------------------===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,60 +14,63 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file
-/// Implements the \c ProcessIntrinsicsAtIRLevelPass class.
+/// Implements the \c CodeGenPreparePass class.
 //===----------------------------------------------------------------------===//
-#include "luthier/ToolCodeGen/ProcessIntrinsicsAtIRLevelPass.h"
+#include "luthier/ToolCodeGen/CodeGenPreparePass.h"
 #include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Intrinsic/IntrinsicProcessor.h"
 #include "luthier/Intrinsic/ReadReg.h"
 #include "luthier/Intrinsic/ReadSVA.h"
+#include "luthier/Intrinsic/ScalarValueArgument.h"
 #include "luthier/Intrinsic/WriteReg.h"
 #include "luthier/LLVM/streams.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorsAnalysis.h"
-#include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/StringMap.h>
+#include "luthier/ToolCodeGen/PrototypeCallGraph.h"
 #include <llvm/ADT/Twine.h>
 #include <llvm/CodeGen/MachineModuleInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/Metadata.h>
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/ScopedPrinter.h>
 #include <sstream>
 
 #undef DEBUG_TYPE
 
-#define DEBUG_TYPE "luthier-process-intrinsics-at-ir-level-pass"
+#define DEBUG_TYPE "luthier-code-gen-prepare"
 
-llvm::PreservedAnalyses
-luthier::ProcessIntrinsicsAtIRLevelPass::run(llvm::Module &IModule,
-                                             llvm::ModuleAnalysisManager &MAM) {
+namespace luthier {
+llvm::PreservedAnalyses CodeGenPreparePass::run(Prototype &Prototype,
+                                                PrototypeAnalysisManager &PAM) {
 
-  LLVM_DEBUG(luthier::dbgs() << "=== ProcessIntrinsicsAtIRLevelPass: module '"
-                             << IModule.getName() << "' ===\n");
+  LLVM_DEBUG(luthier::dbgs() << "=== CodeGenPrepare: prototype '"
+                             << Prototype.getName() << "' ===\n");
+
+  llvm::Module &IModule = Prototype.getInstrumentationModule();
+
+  llvm::ModuleAnalysisManager &IMAM =
+      PAM.getResult<IModuleAnalysisManagerPrototypeProxy>(Prototype)
+          .getManager();
 
   const auto &IntrinsicsProcessors =
-      MAM.getResult<IntrinsicsProcessorsAnalysis>(IModule);
+      IMAM.getResult<IntrinsicsProcessorsAnalysis>(IModule);
 
   auto &TM = reinterpret_cast<const llvm::GCNTargetMachine &>(
-      MAM.getResult<llvm::MachineModuleAnalysis>(IModule).getMMI().getTarget());
+      IMAM.getResult<llvm::MachineModuleAnalysis>(IModule).getMMI().getTarget());
 
-  // Per-run dedup map: signature -> opaque key. Two semantically identical
-  // intrinsic invocations share the same key and named-MD entry.
-  llvm::StringMap<std::string> SignatureToKey;
-  unsigned NextKeyId = 0;
+  llvm::SmallVector<llvm::Function *, 4> InjectedPayloads;
 
   // Iterate over all functions and find the ones marked as a Luthier
   // intrinsic. Early increment since we remove the intrinsic function once
   // we have processed all its users.
-  for (auto &F : llvm::make_early_inc_range(IModule.functions())) {
-    if (F.hasFnAttribute(IntrinsicAttribute)) {
+  for (auto &F : llvm::make_early_inc_range(IModule)) {
+    if (F.hasFnAttribute(InjectedPayloadAttribute)) {
+      InjectedPayloads.push_back(&F);
+    } else if (F.hasFnAttribute(IntrinsicAttribute)) {
       // Find the processor for this intrinsic
       auto IntrinsicName =
           F.getFnAttribute(IntrinsicAttribute).getValueAsString();
-
 
       // Built processors not registered with the intrinsic processor
       IntrinsicIRProcessorFunc IRProcessor;
@@ -182,5 +185,41 @@ luthier::ProcessIntrinsicsAtIRLevelPass::run(llvm::Module &IModule,
     }
   }
 
+  /// The SVA and workitem-ID `amdgpu-no-*` attributes related to prototype
+  /// calling convention implicit arguments
+  static constexpr const char *NoAttrNames[] = {
+      ScalarValueArgumentInfo<DISPATCH_ID>::NoAttrName,
+      ScalarValueArgumentInfo<DISPATCH_PTR>::NoAttrName,
+      ScalarValueArgumentInfo<QUEUE_PTR>::NoAttrName,
+      ScalarValueArgumentInfo<IMPLICIT_ARG_BUFFER>::NoAttrName,
+      ScalarValueArgumentInfo<WORKGROUP_ID_X>::NoAttrName,
+      ScalarValueArgumentInfo<WORKGROUP_ID_Y>::NoAttrName,
+      ScalarValueArgumentInfo<WORKGROUP_ID_Z>::NoAttrName,
+      "amdgpu-no-workitem-id-x",
+      "amdgpu-no-workitem-id-y",
+      "amdgpu-no-workitem-id-z"};
+
+  const auto &CG = PAM.getResult<PrototypeCallGraphAnalysis>(Prototype);
+  llvm::SmallVector<llvm::StringRef, 10> AttrsToDrop;
+  if (!CG.isFullyRecovered()) {
+    /// Conservatively drop all attributes if the callgraph is not recovered
+    /// to force placement of all ABI args
+    AttrsToDrop.append(std::begin(NoAttrNames), std::end(NoAttrNames));
+  } else {
+    /// Otherwise only drop an attribute from all payloads if any payload
+    /// requests the ABI arg
+    for (const char *AttrName : NoAttrNames) {
+      if (llvm::any_of(InjectedPayloads, [&](llvm::Function *F) {
+            return !F->hasFnAttribute(AttrName);
+          }))
+        AttrsToDrop.push_back(AttrName);
+    }
+  }
+  for (llvm::Function *F : InjectedPayloads) {
+    for (llvm::StringRef AttrName : AttrsToDrop)
+      F->removeFnAttr(AttrName);
+  }
+
   return llvm::PreservedAnalyses::all();
 }
+} // namespace luthier
