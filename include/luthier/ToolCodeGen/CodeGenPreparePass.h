@@ -35,8 +35,8 @@ class CodeGenPreparePass
 public:
   CodeGenPreparePass() = default;
 
-  llvm::PreservedAnalyses run(Prototype &Prototype,
-                              PrototypeAnalysisManager &PAM);
+  llvm::PreservedAnalyses run(llvm::Module &IModule,
+                              llvm::ModuleAnalysisManager &IMAM);
 };
 
 } // namespace luthier
