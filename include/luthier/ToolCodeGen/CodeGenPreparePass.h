@@ -26,15 +26,9 @@ namespace luthier {
 class Prototype;
 
 /// \brief A pass scheduled at the very end of the instrumentation module's IR
-/// optimization pipeline, in charge of:
-/// - Replacing all Luthier intrinsic usages with inline assembly
-/// place holders so that \c IntrinsicMIRLoweringPass emits appropriate
-/// sequences of MIs in their place after ISEL.
-/// - Aggregating all `"amdgpu-no-*"` attributes on injected payloads, and
-/// then forcing all injected payloads have the same set of `"amdgpu-no-*"`
-/// attributes. This way, \c IntrinsicMIRLoweringPass can pack and unpack
-/// all lanes of the SVA into virtual SGPRs, thus avoiding any nightmare
-/// associated with preserving the SVA and its WWM register in the backend.
+/// optimization pipeline, in charge of replacing all Luthier intrinsic usages
+/// with inline assembly place holders so that \c IntrinsicMIRLoweringPass
+/// emits appropriate sequences of MIs in their place after ISEL.
 class CodeGenPreparePass
     : public llvm::RequiredPassInfoMixin<CodeGenPreparePass> {
 

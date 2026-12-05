@@ -22,7 +22,6 @@
 #include "luthier/Intrinsic/IntrinsicProcessor.h"
 #include "luthier/Intrinsic/ReadReg.h"
 #include "luthier/Intrinsic/ReadSVA.h"
-#include "luthier/Intrinsic/ScalarValueArgument.h"
 #include "luthier/Intrinsic/WriteReg.h"
 #include "luthier/LLVM/streams.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
@@ -33,7 +32,6 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/Support/FormatVariadic.h>
-#include <llvm/Support/ScopedPrinter.h>
 #include <sstream>
 
 #undef DEBUG_TYPE
@@ -59,15 +57,11 @@ llvm::PreservedAnalyses CodeGenPreparePass::run(Prototype &Prototype,
   auto &TM = reinterpret_cast<const llvm::GCNTargetMachine &>(
       IMAM.getResult<llvm::MachineModuleAnalysis>(IModule).getMMI().getTarget());
 
-  llvm::SmallVector<llvm::Function *, 4> InjectedPayloads;
-
   // Iterate over all functions and find the ones marked as a Luthier
   // intrinsic. Early increment since we remove the intrinsic function once
   // we have processed all its users.
   for (auto &F : llvm::make_early_inc_range(IModule)) {
-    if (F.hasFnAttribute(InjectedPayloadAttribute)) {
-      InjectedPayloads.push_back(&F);
-    } else if (F.hasFnAttribute(IntrinsicAttribute)) {
+    if (F.hasFnAttribute(IntrinsicAttribute)) {
       // Find the processor for this intrinsic
       auto IntrinsicName =
           F.getFnAttribute(IntrinsicAttribute).getValueAsString();
@@ -183,41 +177,6 @@ llvm::PreservedAnalyses CodeGenPreparePass::run(Prototype &Prototype,
       F.dropAllReferences();
       F.eraseFromParent();
     }
-  }
-
-  /// The SVA and workitem-ID `amdgpu-no-*` attributes related to prototype
-  /// calling convention implicit arguments
-  static constexpr const char *NoAttrNames[] = {
-      ScalarValueArgumentInfo<DISPATCH_ID>::NoAttrName,
-      ScalarValueArgumentInfo<DISPATCH_PTR>::NoAttrName,
-      ScalarValueArgumentInfo<QUEUE_PTR>::NoAttrName,
-      ScalarValueArgumentInfo<IMPLICIT_ARG_BUFFER>::NoAttrName,
-      ScalarValueArgumentInfo<WORKGROUP_ID_X>::NoAttrName,
-      ScalarValueArgumentInfo<WORKGROUP_ID_Y>::NoAttrName,
-      ScalarValueArgumentInfo<WORKGROUP_ID_Z>::NoAttrName,
-      "amdgpu-no-workitem-id-x",
-      "amdgpu-no-workitem-id-y",
-      "amdgpu-no-workitem-id-z"};
-
-  const auto &CG = PAM.getResult<PrototypeCallGraphAnalysis>(Prototype);
-  llvm::SmallVector<llvm::StringRef, 10> AttrsToDrop;
-  if (!CG.isFullyRecovered()) {
-    /// Conservatively drop all attributes if the callgraph is not recovered
-    /// to force placement of all ABI args
-    AttrsToDrop.append(std::begin(NoAttrNames), std::end(NoAttrNames));
-  } else {
-    /// Otherwise only drop an attribute from all payloads if any payload
-    /// requests the ABI arg
-    for (const char *AttrName : NoAttrNames) {
-      if (llvm::any_of(InjectedPayloads, [&](llvm::Function *F) {
-            return !F->hasFnAttribute(AttrName);
-          }))
-        AttrsToDrop.push_back(AttrName);
-    }
-  }
-  for (llvm::Function *F : InjectedPayloads) {
-    for (llvm::StringRef AttrName : AttrsToDrop)
-      F->removeFnAttr(AttrName);
   }
 
   return llvm::PreservedAnalyses::all();
