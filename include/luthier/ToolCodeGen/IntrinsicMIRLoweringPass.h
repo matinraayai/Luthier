@@ -16,10 +16,14 @@
 /// \file
 /// Describes the Intrinsic MIR Lowering Pass, in charge of:
 /// - Discovering inline assembly placeholder instructions of Luthier intrinsics
-/// and replacing them with the appropriate sequence of machine instructions.
+/// inside the instrumentation module and replacing them with the appropriate
+/// sequence of machine instructions.
 /// - Lowering \c readReg and \c writeReg intrinsics inside injected payloads.
-/// - Emitting setup and teardown instructions of implicit args from/to the
-/// SVA WWM register.
+/// - Emitting setup and teardown instructions inside injected payload for
+/// extracting all active lanes of the SVA WWM register into virtual SGPRs and
+/// putting them back in their appropriate SVA lane at the very end.
+/// - Loading threadIdx.* stored at +4 DWORD of the instrumentation stack into
+/// the appropriate VGPR of the injected payload functions that require it.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
 #define LUTHIER_TOOL_CODE_GEN_INTRINSIC_MIR_LOWERING_PASS_H
