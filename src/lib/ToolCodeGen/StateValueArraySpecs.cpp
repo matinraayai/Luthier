@@ -130,6 +130,13 @@ StateValueArraySpecsAnalysis::run(Prototype &IP,
 
     uint8_t NextLane = StateValueArraySpecs::StackBufferRsrcStoreLane + 4;
 
+    if (ST.hasFlatScratchEnabled() && !ST.hasArchitectedFlatScratch()) {
+      Out.ScratchSpillLane = NextLane;
+      NextLane += 2;
+      Out.ScratchStoreLane = NextLane;
+      NextLane += 2;
+    }
+
     const unsigned WaveSize [[maybe_unused]] = ST.getWavefrontSize();
 
     /// Assign per-SA lane bases in enum order.
