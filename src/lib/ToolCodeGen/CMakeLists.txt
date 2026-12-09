@@ -108,7 +108,7 @@ add_library(LuthierToolCodeGen OBJECT
         StateValueArraySpecs.cpp
         IPPredicatedCFG.cpp
         StateValueArrayStorage.cpp
-        ProcessIntrinsicsAtIRLevelPass.cpp
+        CodeGenPreparePass.cpp
         IPPredicatedLivenessPass.cpp
         InjectedPayloadPreserveLiveRegsPass.cpp
         MIRConvenience.cpp
