@@ -64,53 +64,6 @@ void emitSGPRSwap(llvm::MachineBasicBlock::iterator InsertionPoint,
 void emitSGPRSwap(llvm::MachineBasicBlock &MBB, llvm::MCRegister SrcSGPR,
                   llvm::MCRegister DestSGPR);
 
-/// Exchange the wave's live \c FLAT_SCR pair with the pair of SGPRs a state
-/// value array storage scheme keeps the instrumentation's flat scratch base
-/// in, appending the moves at the end of \p MBB . Calling it a second time
-/// undoes the first, so a scratch access is bracketed by two identical calls.
-///
-/// The mechanism is generation-dependent, which is why the two absolute-flat-
-/// scratch storage schemes are split:
-///   * **GFX9** — \c FLAT_SCR_LO / \c FLAT_SCR_HI are ordinary addressable
-///     SGPRs, so each half is exchanged with a three-\c S_XOR_B32 swap and
-///     \p TempSGPR is not touched.
-///   * **GFX10+** — \c FLAT_SCR is reachable only through
-///     \c S_GETREG_B32 / \c S_SETREG_B32 (see
-///     \c SIFrameLowering::emitEntryFunctionFlatScratchInit ), and neither
-///     can name a second register, so there is no XOR trick available. Each
-///     half becomes a three-move rotation through \p TempSGPR :
-///     <tt>getreg TempSGPR</tt>, <tt>setreg InstFS</tt>,
-///     <tt>InstFS = TempSGPR</tt>.
-///
-/// \param MBB block to append the swap to
-/// \param InstFSLo SGPR holding the lo half of the instrumentation's flat
-/// scratch base on entry, and the application's on exit
-/// \param InstFSHi as \p InstFSLo , for the hi half
-/// \param TempSGPR a scratch SGPR, clobbered; only read on GFX10+
-void emitFlatScratchSwap(llvm::MachineBasicBlock &MBB,
-                         llvm::MCRegister InstFSLo, llvm::MCRegister InstFSHi,
-                         llvm::MCRegister TempSGPR);
-
-/// Park the wave's live \c FLAT_SCR pair in SVA lanes
-/// <tt>[Lane, Lane + 1]</tt> of \p SVAVGPR , appending at the end of
-/// \p MBB .
-///
-/// \p TempSGPR is only read on GFX10+, where \c FLAT_SCR cannot be a
-/// \c V_WRITELANE_B32 source (nor an \c S_MOV_B32 one) and has to be pulled
-/// out with \c S_GETREG_B32 first. On GFX9 the lane moves name \c FLAT_SCR_LO
-/// and \c FLAT_SCR_HI directly and \p TempSGPR may be a null register.
-void emitFlatScratchSaveToSVALanes(llvm::MachineBasicBlock &MBB,
-                                   llvm::MCRegister SVAVGPR, unsigned Lane,
-                                   llvm::MCRegister TempSGPR);
-
-/// Inverse of \c emitFlatScratchSaveToSVALanes : install \c FLAT_SCR from SVA
-/// lanes <tt>[Lane, Lane + 1]</tt> of \p SVAVGPR . Used both to restore a
-/// parked pair and to install the instrumentation's own base out of the SVA's
-/// \c FLAT_SCRATCH scalar-argument lanes.
-void emitFlatScratchLoadFromSVALanes(llvm::MachineBasicBlock &MBB,
-                                     llvm::MCRegister SVAVGPR, unsigned Lane,
-                                     llvm::MCRegister TempSGPR);
-
 /// Swaps the value between \p ScrVGPR and \p DestVGPR by inserting 3
 /// <tt>V_XOR_B32_e32</tt>s before \p InsertionPoint
 void emitVGPRSwap(llvm::MachineBasicBlock::iterator InsertionPoint,

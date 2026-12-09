@@ -23,11 +23,13 @@
 #include <SIDefines.h>
 #include <SIInstrInfo.h>
 #include <SIRegisterInfo.h>
+#include <algorithm>
+#include <cassert>
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/CodeGen/LivePhysRegs.h>
 #include <llvm/CodeGen/MachineFunction.h>
 #include <llvm/CodeGen/MachineInstrBuilder.h>
 #include <llvm/Support/MathExtras.h>
-#include <algorithm>
-#include <cassert>
 
 namespace luthier {
 
@@ -61,7 +63,6 @@ static void emitSGPRSwapImpl(llvm::MachineBasicBlock &MBB,
                              llvm::MachineBasicBlock::iterator InsertionPoint,
                              llvm::MCRegister SrcSGPR,
                              llvm::MCRegister DestSGPR) {
-  // Swap-with-self is a no-op
   if (SrcSGPR == DestSGPR)
     return;
   const auto *TII = MBB.getParent()->getSubtarget().getInstrInfo();
@@ -88,113 +89,6 @@ void emitSGPRSwap(llvm::MachineBasicBlock::iterator InsertionPoint,
 void emitSGPRSwap(llvm::MachineBasicBlock &MBB, llvm::MCRegister SrcSGPR,
                   llvm::MCRegister DestSGPR) {
   emitSGPRSwapImpl(MBB, MBB.end(), SrcSGPR, DestSGPR);
-}
-
-/// \return the raw 16-bit \c HwregEncoding immediate naming one half of
-/// \c FLAT_SCR .
-///
-/// The two SOPK instructions that consume it disagree on how it is signed, and
-/// \c SIInstrInfo::verifyInstruction rejects the wrong choice:
-/// \c S_GETREG_B32 is in \c SIInstrInfo::sopkIsZext 's list and so needs an
-/// \c isUInt<16> operand, while \c S_SETREG_B32 is not and needs an
-/// \c isInt<16> one. A 32-bit-wide encoding sets the top size bits, so the
-/// value does not fit both; use \c flatScratchGetregImm and
-/// \c flatScratchSetregImm rather than this directly.
-static uint16_t flatScratchHwregEncoding(bool Hi) {
-  using namespace llvm::AMDGPU::Hwreg;
-  return static_cast<uint16_t>(
-      HwregEncoding::encode(Hi ? ID_FLAT_SCR_HI : ID_FLAT_SCR_LO, 0, 32));
-}
-
-/// \return the \c FLAT_SCR half's hwreg immediate, zero-extended for
-/// \c S_GETREG_B32 .
-static int64_t flatScratchGetregImm(bool Hi) {
-  return static_cast<int64_t>(flatScratchHwregEncoding(Hi));
-}
-
-/// \return the \c FLAT_SCR half's hwreg immediate, sign-extended for
-/// \c S_SETREG_B32 . This is the form LLVM's own
-/// \c SIFrameLowering::emitEntryFunctionFlatScratchInit uses.
-static int64_t flatScratchSetregImm(bool Hi) {
-  return static_cast<int64_t>(
-      static_cast<int16_t>(flatScratchHwregEncoding(Hi)));
-}
-
-void emitFlatScratchSwap(llvm::MachineBasicBlock &MBB,
-                         llvm::MCRegister InstFSLo, llvm::MCRegister InstFSHi,
-                         llvm::MCRegister TempSGPR) {
-  const auto &ST = MBB.getParent()->getSubtarget<llvm::GCNSubtarget>();
-  const auto &TII = *ST.getInstrInfo();
-  if (!llvm::AMDGPU::isGFX10Plus(ST)) {
-    // FLAT_SCR_LO / FLAT_SCR_HI are addressable SGPRs here, so the exchange is
-    // two ordinary register swaps and no temporary is needed.
-    emitSGPRSwap(MBB, llvm::AMDGPU::FLAT_SCR_HI, InstFSHi);
-    emitSGPRSwap(MBB, llvm::AMDGPU::FLAT_SCR_LO, InstFSLo);
-    return;
-  }
-  // GFX10+: FLAT_SCR is a hardware register reachable only through
-  // S_GETREG_B32 / S_SETREG_B32, neither of which can name a second register,
-  // so the XOR trick is unavailable. Rotate each half through TempSGPR:
-  //   TempSGPR <- FLAT_SCR_x ; FLAT_SCR_x <- InstFSx ; InstFSx <- TempSGPR
-  // which leaves the application's half in InstFSx, exactly as the GFX9 swap
-  // does, so a second call restores it.
-  auto SwapHalf = [&](bool Hi, llvm::MCRegister InstFS) {
-    (void)llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_GETREG_B32), TempSGPR)
-        .addImm(flatScratchGetregImm(Hi));
-    (void)llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_SETREG_B32))
-        .addReg(InstFS)
-        .addImm(flatScratchSetregImm(Hi));
-    (void)llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_MOV_B32), InstFS)
-        .addReg(TempSGPR, llvm::RegState::Kill);
-  };
-  SwapHalf(/*Hi=*/true, InstFSHi);
-  SwapHalf(/*Hi=*/false, InstFSLo);
-}
-
-void emitFlatScratchSaveToSVALanes(llvm::MachineBasicBlock &MBB,
-                                   llvm::MCRegister SVAVGPR, unsigned Lane,
-                                   llvm::MCRegister TempSGPR) {
-  const auto &ST = MBB.getParent()->getSubtarget<llvm::GCNSubtarget>();
-  if (!llvm::AMDGPU::isGFX10Plus(ST)) {
-    emitMoveFromSGPRToVGPRLane(MBB, llvm::AMDGPU::FLAT_SCR_LO, SVAVGPR, Lane,
-                               false);
-    emitMoveFromSGPRToVGPRLane(MBB, llvm::AMDGPU::FLAT_SCR_HI, SVAVGPR,
-                               Lane + 1, false);
-    return;
-  }
-  assert(TempSGPR && "GFX10+ needs a temporary to read FLAT_SCR out of hwreg");
-  const auto &TII = *ST.getInstrInfo();
-  for (unsigned I = 0; I != 2; ++I) {
-    (void)llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_GETREG_B32), TempSGPR)
-        .addImm(flatScratchGetregImm(/*Hi=*/I == 1));
-    emitMoveFromSGPRToVGPRLane(MBB, TempSGPR, SVAVGPR, Lane + I, true);
-  }
-}
-
-void emitFlatScratchLoadFromSVALanes(llvm::MachineBasicBlock &MBB,
-                                     llvm::MCRegister SVAVGPR, unsigned Lane,
-                                     llvm::MCRegister TempSGPR) {
-  const auto &ST = MBB.getParent()->getSubtarget<llvm::GCNSubtarget>();
-  if (!llvm::AMDGPU::isGFX10Plus(ST)) {
-    emitMoveFromVGPRLaneToSGPR(MBB, SVAVGPR, llvm::AMDGPU::FLAT_SCR_LO, Lane,
-                               false);
-    emitMoveFromVGPRLaneToSGPR(MBB, SVAVGPR, llvm::AMDGPU::FLAT_SCR_HI,
-                               Lane + 1, false);
-    return;
-  }
-  assert(TempSGPR && "GFX10+ needs a temporary to write FLAT_SCR via hwreg");
-  const auto &TII = *ST.getInstrInfo();
-  for (unsigned I = 0; I != 2; ++I) {
-    emitMoveFromVGPRLaneToSGPR(MBB, SVAVGPR, TempSGPR, Lane + I, false);
-    (void)llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_SETREG_B32))
-        .addReg(TempSGPR, llvm::RegState::Kill)
-        .addImm(flatScratchSetregImm(/*Hi=*/I == 1));
-  }
 }
 
 void emitVGPRSwap(llvm::MachineBasicBlock::iterator InsertionPoint,
@@ -339,6 +233,7 @@ llvm::MachineBasicBlock::iterator createSCCSafeSequenceOfMIs(
     llvm::MachineBasicBlock::iterator MI,
     const std::function<void(llvm::MachineBasicBlock &,
                              const llvm::TargetInstrInfo &)> &MIBuilder) {
+  assert(MI->getParent() && "MI has no basic block parent");
   auto &MBB = *MI->getParent();
   auto &MF = *MBB.getParent();
   const auto &TII = *MF.getSubtarget().getInstrInfo();
