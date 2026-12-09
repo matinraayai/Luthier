@@ -32,87 +32,62 @@ namespace luthier {
 /// Luthier must emit a prologue on top of the kernel's original code to
 /// save these values in the state value array VGPR to preserve them
 enum ScalarValueArgument : uint8_t {
-  /// The private segment buffer pointing to the base of the instrumentation
-  /// function stack
-  INSTRUMENTATION_PRIVATE_SEGMENT_BUFFER = 0,
-  SCALAR_VALUE_ARGUMENT_FIRST = INSTRUMENTATION_PRIVATE_SEGMENT_BUFFER,
   /// 64-bit Dispatch ID of the kernel
-  DISPATCH_ID = 1,
-  /// 64-bit flat scratch base address of the wavefront
-  FLAT_SCRATCH = 2,
+  DISPATCH_ID = 0,
+  SCALAR_VALUE_ARGUMENT_FIRST = DISPATCH_ID,
   /// 64-bit address of the dispatch packet of the kernel being executed
   /// TODO: If the original kernel wants the dispatch pointer, we need to
   /// make it point to the **"original"** packet not the instrumented one
-  DISPATCH_PTR = 3,
+  DISPATCH_PTR = 1,
   /// 64-bit address of the HSA queue used to launch the kernel
-  QUEUE_PTR = 4,
+  QUEUE_PTR = 2,
   /// 64-bit address of the instrumentation implicit argument buffer
-  IMPLICIT_ARG_BUFFER = 5,
-  /// 32-bit X component of the workgroup ID (preloaded system SGPR)
-  WORKGROUP_ID_X = 6,
-  /// 32-bit Y component of the workgroup ID (preloaded system SGPR)
-  WORKGROUP_ID_Y = 7,
-  /// 32-bit Z component of the workgroup ID (preloaded system SGPR)
-  WORKGROUP_ID_Z = 8,
-  /// 32-bit X component of lane 0's workitem ID at kernel entry
-  WORKITEM_ID_X = 9,
-  /// 32-bit Y component of lane 0's workitem ID at kernel entry
-  WORKITEM_ID_Y = 10,
-  /// 32-bit Z component of lane 0's workitem ID at kernel entry
-  WORKITEM_ID_Z = 11,
+  IMPLICIT_ARG_BUFFER = 3,
+  /// 32-bit X component of the workgroup ID
+  WORKGROUP_ID_X = 4,
+  /// 32-bit Y component of the workgroup ID
+  WORKGROUP_ID_Y = 5,
+  /// 32-bit Z component of the workgroup ID
+  WORKGROUP_ID_Z = 6,
   /// Marks the last defined scalar value argument
-  SCALAR_VALUE_ARGUMENT_LAST = WORKITEM_ID_Z
+  SCALAR_VALUE_ARGUMENT_LAST = WORKGROUP_ID_Z
 };
 
 template <ScalarValueArgument SA> struct ScalarValueArgumentInfo;
 
-template <>
-struct ScalarValueArgumentInfo<INSTRUMENTATION_PRIVATE_SEGMENT_BUFFER> {
-  static constexpr uint8_t NumLanes = 4;
-};
-
 template <> struct ScalarValueArgumentInfo<DISPATCH_ID> {
   static constexpr uint8_t NumLanes = 2;
-};
-
-template <> struct ScalarValueArgumentInfo<FLAT_SCRATCH> {
-  static constexpr uint8_t NumLanes = 2;
-};
-
-template <> struct ScalarValueArgumentInfo<QUEUE_PTR> {
-  static constexpr uint8_t NumLanes = 2;
+  static constexpr auto NoAttrName = "amdgpu-no-dispatch-id";
 };
 
 template <> struct ScalarValueArgumentInfo<DISPATCH_PTR> {
   static constexpr uint8_t NumLanes = 2;
+  static constexpr auto NoAttrName = "amdgpu-no-dispatch-ptr";
+};
+
+template <> struct ScalarValueArgumentInfo<QUEUE_PTR> {
+  static constexpr uint8_t NumLanes = 2;
+  static constexpr auto NoAttrName = "amdgpu-no-queue-ptr";
 };
 
 template <> struct ScalarValueArgumentInfo<IMPLICIT_ARG_BUFFER> {
   static constexpr uint8_t NumLanes = 2;
+  static constexpr auto NoAttrName = "amdgpu-no-implicitarg-ptr";
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_X> {
   static constexpr uint8_t NumLanes = 1;
+  static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-x";
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_Y> {
   static constexpr uint8_t NumLanes = 1;
+  static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-y";
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_Z> {
   static constexpr uint8_t NumLanes = 1;
-};
-
-template <> struct ScalarValueArgumentInfo<WORKITEM_ID_X> {
-  static constexpr uint8_t NumLanes = 1;
-};
-
-template <> struct ScalarValueArgumentInfo<WORKITEM_ID_Y> {
-  static constexpr uint8_t NumLanes = 1;
-};
-
-template <> struct ScalarValueArgumentInfo<WORKITEM_ID_Z> {
-  static constexpr uint8_t NumLanes = 1;
+  static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-z";
 };
 
 } // namespace luthier
