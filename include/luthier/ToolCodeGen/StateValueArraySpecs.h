@@ -45,16 +45,13 @@ class StateValueArraySpecs {
   /// the injected payload. Always reserved.
   static constexpr uint8_t FramePointerRegSpillLane{1};
 
-  /// Starting lane index for spilling the app's \c EXEC mask. Always reserved.
-  static constexpr uint8_t ExecMaskSpillLane{2};
-
   /// Starting lane index for spilling SGPRs clobbering the instrumentation
   /// stack V#. Always reserved.
-  static constexpr uint8_t StackBufferRsrcSpillLane{4};
+  static constexpr uint8_t StackBufferRsrcSpillLane{2};
 
   /// Starting lane index for storing the instrumentation stack V#. Always
   /// reserved.
-  static constexpr uint8_t StackBufferRsrcStoreLane{8};
+  static constexpr uint8_t StackBufferRsrcStoreLane{6};
 
   /// Starting lane index for spilling the flat scratch register. Only reserved
   /// if the target has an absolute flat scratch.
@@ -78,10 +75,6 @@ public:
 
   [[nodiscard]] static constexpr uint8_t getFramePointerRegSpillLane() {
     return FramePointerRegSpillLane;
-  }
-
-  [[nodiscard]] static constexpr uint8_t getExecMaskSpillLane() {
-    return ExecMaskSpillLane;
   }
 
   [[nodiscard]] static uint8_t getRsrcBufferSpillLane() {
