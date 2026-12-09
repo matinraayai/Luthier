@@ -308,8 +308,8 @@ static std::shared_ptr<StateValueArrayStorage> findFixedStateValueArrayStorage(
           NumAGPRsUsedByStorage <= AGPRsScavenged.size()) {
         LLVM_DEBUG(luthier::dbgs()
                        << "Found a suitable fixed storage scheme!\n";);
-        auto Out = StateValueArrayStorage::createSVAStorage(
-            {}, AGPRsScavenged, SGPRsScavenged, StorageScheme);
+        auto Out = StateValueArrayStorage::createSVAStorage({}, AGPRsScavenged,
+                                                            StorageScheme);
         if (Out.takeError()) {
           return nullptr;
         }
@@ -380,8 +380,7 @@ findFixedStateValueArrayStorageOutsideAppBudget(
     if (NumVGPRsUsedByStorage <= VGPRs.size() &&
         NumAGPRsUsedByStorage <= AGPRs.size() &&
         NumSGPRsUsedByStorage <= SGPRs.size()) {
-      auto Out = StateValueArrayStorage::createSVAStorage(VGPRs, AGPRs, SGPRs,
-                                                          StorageScheme);
+      auto Out = StateValueArrayStorage::createSVAStorage(VGPRs, AGPRs, StorageScheme);
       if (auto Err = Out.takeError()) {
         llvm::consumeError(std::move(Err));
         return nullptr;
@@ -433,8 +432,8 @@ static std::shared_ptr<StateValueArrayStorage> findStateValueArrayStorageAtMI(
           StateValueArrayStorage::getNumSGPRsUsed(StorageScheme);
       if (NumSGPRsUsedByStorage <= SGPRsScavenged.size() &&
           NumAGPRsUsedByStorage <= AGPRsScavenged.size()) {
-        auto Out = StateValueArrayStorage::createSVAStorage(
-            {}, AGPRsScavenged, SGPRsScavenged, StorageScheme);
+        auto Out = StateValueArrayStorage::createSVAStorage({}, AGPRsScavenged,
+                                                            StorageScheme);
         if (Out.takeError()) {
           return nullptr;
         }
@@ -577,105 +576,7 @@ llvm::Error SVStorageAndLoadLocations::calculate(
                                     *StateValueFixedLocation}});
     }
   } else {
-    // If not, we'll have to shuffle between possible state value array
-    // storage schemes
-    for (const auto &MF : MFs) {
-      // The current location of the state value register
-      std::shared_ptr<StateValueArrayStorage> SVS =
-          findStateValueArrayStorageAtMI(*MF, SupportedStorage,
-                                         MaxNumAGPRsUsedByAllStorage,
-                                         MaxNumSGPRsUsedByAllStorage);
-
-      LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-          SVS != nullptr,
-          llvm::formatv("Failed to get a state value array storage for MI {0}.",
-                        *MF->begin()->begin())));
-
-      LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-          llvm::isa<VGPRStateValueArrayStorage>(SVS.get()),
-          "The entry SVS must be stored in a VGPR."));
-
-      const llvm::TargetRegisterInfo &TRI =
-          *MF->getSubtarget().getRegisterInfo();
-
-      // A set of hook insertion points that fall into the current interval
-      llvm::SmallDenseSet<const llvm::MachineInstr *, 4>
-          HookInsertionPointsInCurrentSegment{};
-      for (const auto &MBB : *MF) {
-        // Precompute the per-MI "live before MI" set from the PMBB's
-        // successors' live-ins, walked backward through the block. This
-        // is the set the SVS storage must not collide with.
-        const PredicatedMachineBasicBlock &PMBB = IPCFG.at(MBB);
-        llvm::DenseMap<const llvm::MachineInstr *,
-                       std::unique_ptr<llvm::LivePhysRegs>>
-            LiveBefore;
-        computePerMILiveBefore(MBB, PMBB, IPLiveness, TRI, LiveBefore);
-
-        // Marks the beginning of the current interval we are in this loop
-        llvm::SlotIndex CurrentIntervalBegin =
-            TargetMFAM.getResult<llvm::SlotIndexesAnalysis>(*MF).getMBBStartIdx(
-                &MBB);
-
-        auto &CurrentMBBSegments =
-            StateValueStorageIntervals.insert({&MBB, {}}).first->getSecond();
-        for (const auto &MI : MBB) {
-          if (IPIP.contains(MI))
-            HookInsertionPointsInCurrentSegment.insert(&MI);
-          const llvm::LivePhysRegs &LiveAtMI = *LiveBefore.at(&MI);
-          // - If we have spilled the state value reg and this instruction
-          // will require a hook to be inserted, then we try to relocate the
-          // SVS. In this instance, since the hook will have to load the value
-          // state register anyway, we try and see if after loading it, we can
-          // store it in a V/AGPR.
-          // - If the SVS registers are going to be used, we must relocate
-          // the SVS.
-          // - Otherwise, we keep the SVS in its place.
-          bool TryRelocatingValueStateReg =
-              SVS->getStateValueStorageReg() == 0 && IPIP.contains(MI);
-          llvm::SmallVector<llvm::MCRegister, 4> SVSRegs;
-          SVS->getAllStorageRegisters(SVSRegs);
-          bool MustRelocateStateValue =
-              llvm::any_of(SVSRegs, [&](llvm::MCRegister Reg) {
-                return LiveAtMI.contains(Reg);
-              });
-          // If we have to relocate something, then create a new interval
-          // for it;
-          // Note that reg scavenging might conclude that the values remain
-          // where they are, and that's okay
-          // Also create a new interval if we reach the end of a MBB
-          if (&MI == &MBB.back() || TryRelocatingValueStateReg ||
-              MustRelocateStateValue) {
-            auto NextIndex =
-                &MI == &MBB.back()
-                    ? TargetMFAM.getResult<llvm::SlotIndexesAnalysis>(*MF)
-                          .getMBBEndIdx(&MBB)
-                    : TargetMFAM.getResult<llvm::SlotIndexesAnalysis>(*MF)
-                          .getInstructionIndex(MI);
-            CurrentMBBSegments.emplace_back(CurrentIntervalBegin, NextIndex,
-                                            SVS);
-            for (const auto &HookMI : HookInsertionPointsInCurrentSegment) {
-              auto [HookSVGPR, ClobbersAppReg] =
-                  selectVGPRLoadLocationForInjectedPayload(*HookMI, *SVS,
-                                                           false);
-              InstPointSVSLoadPlans.insert(
-                  {HookMI, InstPointSVALoadPlan{
-                               .StateValueArrayLoadVGPR = HookSVGPR,
-                               .LoadDestClobbersAppVGPR = ClobbersAppReg,
-                               .StateValueStorageLocation = *SVS}});
-            }
-            HookInsertionPointsInCurrentSegment.clear();
-            CurrentIntervalBegin = NextIndex;
-          }
-          if (TryRelocatingValueStateReg || MustRelocateStateValue) {
-            SVS = findStateValueArrayStorageAtMI(*MF, SupportedStorage,
-                                                 MaxNumAGPRsUsedByAllStorage,
-                                                 MaxNumSGPRsUsedByAllStorage);
-            LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-                SVS != nullptr, "Failed to relocate the SVA storage."));
-          }
-        }
-      }
-    }
+    return LUTHIER_MAKE_GENERIC_ERROR("Failed to find a static sva storage");
   }
   return llvm::Error::success();
 }
@@ -698,12 +599,6 @@ SVStorageAndLoadLocationsAnalysis::run(Prototype &IP,
   Result Out;
 
   llvm::Module &TargetModule = IP.getTargetModule();
-
-  // Everything below is read out of the target module, so the target module's
-  // own managers are the ones to go through.
-  llvm::ModuleAnalysisManager &TargetMAM =
-      IPAM.getResult<TargetModuleAnalysisManagerPrototypeProxy>(IP)
-          .getManager();
 
   llvm::FunctionAnalysisManager &TargetFAM =
       IPAM.getResult<TargetFunctionAnalysisManagerPrototypeProxy>(IP)
