@@ -23,26 +23,51 @@
 /// \anchor extended_kernarg_abi
 /// # Extended kernarg buffer ABI
 ///
-/// The instrumented kernel emitted by \c TargetModulePatcherPass reads its
-/// implicit args out of an "extended kernarg buffer" the launcher stands up
-/// in front of every instrumented dispatch. This is the launcher-side
-/// statement of that ABI; the emitter side lives in
-/// \c TargetModulePatcherPass::emitKernargBufferExpansion.
+/// The instrumented kernel emitted by \c TargetModulePatcherPass is launched
+/// with an "extended kernarg buffer" the launcher stands up in front of every
+/// instrumented dispatch. This is the launcher-side statement of that ABI;
+/// the emitter side lives in the initial-entry kernel prologue emitted by
+/// \c TargetModulePatcherPass (\c emitInitialEntryKernelSetup and
+/// \c ExtendedKernargABI ).
 ///
-/// Two shapes, decided per kernel by
-/// \c LoadedKernelInfo::HasAppKernargPrefix, which the launcher reads off
-/// the code object's \c amdhsa.kernels metadata at load time:
+/// Every instrumented kernel uses the same layout, whether or not the
+/// original kernel takes kernel arguments:
 ///
-/// \li \c HasAppKernargPrefix == \c true — the instrumented kernel expects the
-///     original app kernarg address at bytes \c [0,8) and its COV5 hidden-arg
-///     block right after it: <tt>[ app_kernarg_ptr : 64 ][ hidden args ... ]</tt>.
-///     The app's own explicit args are still read through
-///     \c app_kernarg_ptr, so no bytes of them appear in the extended buffer
-///     itself.
+/// | Bytes      | Field                                                    |
+/// |------------|----------------------------------------------------------|
+/// | \c [0,8)   | original app kernarg address (u64)                        |
+/// | \c [8,24)  | instrumentation stack V# of the queue (4 x u32)           |
+/// | \c [24,28) | per-wavefront instrumentation stack size in bytes (u32)   |
+/// | \c [28,36) | original dispatch packet address (u64)                    |
+/// | \c [40,..) | instrumentation implicit (COV5 hidden) arguments          |
 ///
-/// \li \c HasAppKernargPrefix == \c false — the instrumented kernel takes no
-///     explicit kernarg. The extended buffer is just the COV5 hidden block
-///     starting at offset 0: <tt>[ hidden args ... ]</tt>.
+/// The first 36 bytes are the kernel's single explicit argument (a
+/// \c by_value record of size 36 in the \c amdhsa.kernels metadata); the
+/// hidden arguments start at the next 8-byte aligned offset, 40.
+///
+/// \li <b>Original app kernarg address</b> — the \c kernarg_address of the
+///     original dispatch. The app's own explicit (and hidden) args are read
+///     through it, so none of their bytes appear in the extended buffer. The
+///     prologue hands it to the app code in place of the kernarg segment
+///     pointer, and loads any kernarg-preload SGPRs of the original kernel
+///     from it (the hardware kernarg preload is always disabled).
+/// \li <b>Instrumentation stack V#</b> — a buffer resource descriptor covering
+///     the queue's whole instrumentation stack buffer. The prologue adds
+///     <tt>(flatBlockID * wavesPerBlock + waveInBlock) * perWaveSize</tt> to
+///     its base address to obtain the current wavefront's instrumentation
+///     stack, where \c flatBlockID is flattened with the hidden block counts
+///     and \c wavesPerBlock / \c waveInBlock are derived from the hidden group
+///     sizes. The buffer must therefore hold at least
+///     <tt>perWaveSize * totalWavesInTheDispatch</tt> bytes, and must not
+///     cross a 2^48 address boundary.
+/// \li <b>Per-wavefront instrumentation stack size</b> — \c perWaveSize above.
+/// \li <b>Original dispatch packet address</b> — the dispatch packet the app
+///     sees: the prologue hands it to the app code in place of the
+///     hardware-preloaded dispatch pointer, and it is the value the
+///     instrumentation reads as the dispatch pointer.
+/// \li <b>Instrumentation implicit arguments</b> — the hidden argument block,
+///     including \c hidden_block_count_{x,y} and \c hidden_group_size_{x,y,z}
+///     which the prologue always reads.
 ///
 /// The total buffer size is the instrumented kernel's
 /// \c kernel_descriptor_t::kernarg_size. Each hidden slot is placed at the
@@ -388,13 +413,13 @@ protected:
     const llvm::amdhsa::kernel_descriptor_t *KDHostAddress{nullptr};
     /// The kernel's hidden arguments, in metadata order.
     llvm::SmallVector<HiddenArgInfo, 8> HiddenArgs;
-    /// True iff the kernel expects the original app kernarg pointer at the
-    /// first 8 bytes of the extended kernarg buffer. Derived from
-    /// \c amdhsa.kernels metadata: the patcher restages the app kernel's
-    /// first kernarg as an 8-byte address record at offset 0 (see
-    /// \c TargetModulePatcherPass::emitKernargBufferExpansion), so the
-    /// prefix's presence is exactly whether the metadata declares any
-    /// non-hidden argument. See
+    /// True iff the kernel expects the extended kernarg prefix (original
+    /// app kernarg pointer, instrumentation stack V#, per-wave stack size,
+    /// original dispatch packet) at the start of the extended kernarg
+    /// buffer. Under the current ABI the patcher always emits that prefix as
+    /// the kernel's single 36-byte explicit argument, so this is always true
+    /// for instrumented kernels; it is kept until the loader is updated to
+    /// the new ABI. See
     /// \ref extended_kernarg_abi "Extended kernarg buffer ABI".
     bool HasAppKernargPrefix{false};
   };
