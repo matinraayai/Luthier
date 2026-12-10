@@ -364,25 +364,24 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     bool AlwaysPreserve;
   };
   llvm::SmallVector<FrameLane, 8> FrameLanes;
-  if (llvm::MCRegister SP = SIMFI->getStackPtrOffsetReg();
-      llvm::AMDGPU::SGPR_32RegClass.contains(SP))
+  // The payload's stack pointer, frame pointer, and instrumentation stack V#
+  // (s[0:3]) are always set up by InjectedPayloadPEIPass
+  FrameLanes.push_back({SIMFI->getStackPtrOffsetReg(),
+                        StateValueArraySpecs::getStackPointerRegSpillLane(),
+                        false});
+  FrameLanes.push_back({SIMFI->getFrameOffsetReg(),
+                        StateValueArraySpecs::getFramePointerRegSpillLane(),
+                        false});
+  for (unsigned I = 0; I < 4; ++I)
     FrameLanes.push_back(
-        {SP, StateValueArraySpecs::getStackPointerRegSpillLane(), false});
-  if (llvm::MCRegister FP = SIMFI->getFrameOffsetReg();
-      llvm::AMDGPU::SGPR_32RegClass.contains(FP))
-    FrameLanes.push_back(
-        {FP, StateValueArraySpecs::getFramePointerRegSpillLane(), false});
-  if (llvm::MCRegister PSB = SIMFI->getScratchRSrcReg();
-      llvm::AMDGPU::SGPR_128RegClass.contains(PSB)) {
-    for (unsigned I = 0; I < 4; ++I)
-      FrameLanes.push_back(
-          {TRI->getSubReg(PSB, llvm::SIRegisterInfo::getSubRegFromChannel(I)),
-           static_cast<uint8_t>(StateValueArraySpecs::getRsrcBufferSpillLane() +
-                                I),
-           false});
-  }
+        {TRI->getSubReg(SIMFI->getScratchRSrcReg(),
+                        llvm::SIRegisterInfo::getSubRegFromChannel(I)),
+         static_cast<uint8_t>(StateValueArraySpecs::getRsrcBufferSpillLane() +
+                              I),
+         false});
   // The flat scratch register is always overwritten on targets with absolute
-  // flat scratch (see step 4), so the app's value of it is always preserved
+  // flat scratch by InjectedPayloadPEIPass, so the app's value of it is always
+  // preserved
   if (std::optional<uint8_t> FSLane = SVASpecs.getScratchSpillLane()) {
     FrameLanes.push_back({llvm::AMDGPU::FLAT_SCR_LO, *FSLane, true});
     FrameLanes.push_back({llvm::AMDGPU::FLAT_SCR_HI,
@@ -530,41 +529,6 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
   });
   if (Failed)
     return true;
-
-  // On targets with absolute flat scratch, the flat scratch register must
-  // always be set to the instrumentation's scratch, saved in the SVA's scratch
-  // store lanes. The app's value is preserved in the scratch spill lanes (see
-  // step 3).
-  if (SVASpecs.getScratchSpillLane()) {
-    std::optional<uint8_t> FSStoreLane = SVASpecs.getScratchStoreLane();
-    if (!FSStoreLane) {
-      emitError("the SVA has flat scratch spill lanes but no flat scratch "
-                "store lanes");
-      return true;
-    }
-    llvm::Register FSLo = readSVALane(*FSStoreLane);
-    llvm::Register FSHi = readSVALane(*FSStoreLane + 1);
-    if (ST.getGeneration() >= llvm::AMDGPUSubtarget::GFX10) {
-      // FLAT_SCR can only be written via S_SETREG on GFX10+
-      using namespace llvm::AMDGPU::Hwreg;
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                          TII->get(llvm::AMDGPU::S_SETREG_B32))
-          .addReg(FSLo)
-          .addImm(int16_t(HwregEncoding::encode(ID_FLAT_SCR_LO, 0, 32)));
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                          TII->get(llvm::AMDGPU::S_SETREG_B32))
-          .addReg(FSHi)
-          .addImm(int16_t(HwregEncoding::encode(ID_FLAT_SCR_HI, 0, 32)));
-    } else {
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL, TII->get(llvm::AMDGPU::COPY),
-                          llvm::AMDGPU::FLAT_SCR_LO)
-          .addReg(FSLo);
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL, TII->get(llvm::AMDGPU::COPY),
-                          llvm::AMDGPU::FLAT_SCR_HI)
-          .addReg(FSHi);
-    }
-    removeLiveIn(llvm::AMDGPU::FLAT_SCR);
-  }
 
   /// 5. If the payload requires any of the threadIdx.* values (i.e.
   /// any of the `amdgpu-no-threadIdx.*` is absent from the payload attribute
