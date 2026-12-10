@@ -33,7 +33,9 @@
 #include <llvm/IR/PassManager.h>
 
 namespace llvm {
+class LivePhysRegs;
 class MachineFunction;
+class MachineInstr;
 } // namespace llvm
 
 namespace luthier {
@@ -42,19 +44,32 @@ class StateValueArraySpecs;
 
 class InjectedPayloadAndInstPoint;
 class SVStorageAndLoadLocations;
+struct InstPointSVALoadPlan;
 
 class IntrinsicMIRLoweringPass
     : public llvm::RequiredPassInfoMixin<IntrinsicMIRLoweringPass> {
 private:
-  bool processMachineFunction(
-      llvm::MachineFunction &MF, bool IsInjectedPayload,
-      const IntrinsicsProcessorsAnalysis::Result &IntrinsicsProcessors,
-      const StateValueArraySpecs &SVASpecs, llvm::MCRegister SVAVGPR);
+  /// Lowers the Luthier intrinsic inline assembly placeholders of \p MF using
+  /// their registered processors; Other inline assembly is left unchanged.
+  /// Emits an error if a \c luthier::readReg or \c luthier::writeReg is
+  /// encountered.
+  bool lowerIntrinsics(
+      llvm::MachineFunction &MF,
+      const IntrinsicsProcessorsAnalysis::Result &IntrinsicsProcessors);
 
-  bool lowerIntrinsics(Prototype &IP, PrototypeAnalysisManager &IPAM,
-                       const StateValueArraySpecs &SVASpecs,
-                       const InjectedPayloadAndInstPoint &IPIP,
-                       const SVStorageAndLoadLocations &SVLocations);
+  /// Lowers the intrinsics of the injected payload \p MF, and emits its SVA
+  /// setup/teardown and the accesses to the app registers declared by its
+  /// \p PatchPoint
+  /// \param LoadPlan the SVA load plan of \p PatchPoint
+  /// \param LiveAtPatchPoint registers live-out of \p PatchPoint, or
+  /// \c nullptr if unknown (every frame spill lane is then preserved)
+  bool processInjectedPayload(
+      llvm::MachineFunction &MF,
+      const IntrinsicsProcessorsAnalysis::Result &IntrinsicsProcessors,
+      const StateValueArraySpecs &SVASpecs,
+      const llvm::MachineInstr &PatchPoint,
+      const InstPointSVALoadPlan &LoadPlan,
+      const llvm::LivePhysRegs *LiveAtPatchPoint);
 
 public:
   IntrinsicMIRLoweringPass() = default;
