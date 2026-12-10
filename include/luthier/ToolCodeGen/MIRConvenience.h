@@ -198,20 +198,22 @@ void emitStoreToEmergencySVSScratchSpillLocation(
     llvm::MachineBasicBlock &MBB, llvm::MCRegister SADDRScratchSGPR,
     llvm::MCRegister SrcVGPR, bool KillSource);
 
-/// Byte size of the instrumentation stack's reserved two-slot carve-out.
+/// Byte size of the instrumentation stack's reserved three-slot carve-out.
 ///
 /// Luthier's instrumentation stack is pinned to the start of the wavefront's
 /// private segment — the instrumentation stack pointer is the constant zero —
-/// and these two slots sit at the very bottom of it:
+/// and these three slots sit at the very bottom of it:
 ///   * \c [0, 4) — emergency \c VGPR0 courier slot.
 ///   * \c [4, 8) — emergency state-value-array slot.
+///   * \c [8, 12) — packed work-item ID (\c threadIdx.* ) slot, read by
+///     injected payloads at <tt>SP - 4</tt>.
 /// A payload's own frame therefore begins at
 /// \c InstrumentationSlotsReservation , and the application's frame begins
 /// above the whole instrumentation reserve —
 /// \c WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE bytes up — which is the
 /// displacement \c RebaseAppScratchAccessesPass adds to every application
 /// scratch access.
-inline constexpr unsigned InstrumentationSlotsReservation = 8;
+inline constexpr unsigned InstrumentationSlotsReservation = 12;
 
 /// Mirrors \c getScratchScaleFactor in LLVM's \c SIFrameLowering.cpp: a stack
 /// pointer register holds a plain byte offset when flat scratch is enabled, and
