@@ -278,6 +278,16 @@ InjectedPayloadPEIPass::run(llvm::MachineFunction &MF,
   if (StateValueStorage.requiresLoadAndStoreBeforeUse())
     StateValueStorage.emitCodeToLoadSVA(*EntryInsertPt, SVAVGPR);
 
+  // Wait on every outstanding memory operation before setting up the frame,
+  // so that the SVA load and the registers scavenged for it are not hazards
+  // to the frame setup below.
+  // FIXME: Look at the outstanding waitcnt operations instead of a blanket wait
+  (void)llvm::BuildMI(EntryMBB, EntryInsertPt, llvm::DebugLoc(),
+                      TII->get(llvm::AMDGPU::S_WAITCNT))
+      .addImm(llvm::AMDGPU::encodeWaitcnt(
+          llvm::AMDGPU::getIsaVersion(ST.getCPU()), /*Vmcnt=*/0, /*Expcnt=*/0,
+          /*Lgkmcnt=*/0));
+
   auto subRegOf = [&](llvm::MCRegister BaseReg, unsigned Channel) {
     return llvm::MCRegister(TRI->getSubReg(
         BaseReg, llvm::SIRegisterInfo::getSubRegFromChannel(Channel)));
