@@ -105,6 +105,23 @@ template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_Z> {
       llvm::AMDGPUFunctionArgInfo::PreloadedValue::WORKGROUP_ID_Z;
 };
 
+template <typename Fn, std::size_t... Is>
+void forEachScalarValueArgument(Fn &&F, std::index_sequence<Is...>) {
+  (F(std::integral_constant<ScalarValueArgument,
+                            static_cast<ScalarValueArgument>(
+                                SCALAR_VALUE_ARGUMENT_FIRST + Is)>{}),
+   ...);
+}
+
+/// Invokes \p F on every \c ScalarValueArgument.
+template <typename Fn> void forEachScalarValueArgument(Fn &&F) {
+  forEachScalarValueArgument(
+      std::forward<Fn>(F),
+      std::make_index_sequence<static_cast<std::size_t>(
+                                   SCALAR_VALUE_ARGUMENT_LAST) -
+                               SCALAR_VALUE_ARGUMENT_FIRST + 1>{});
+}
+
 } // namespace luthier
 
 #endif
