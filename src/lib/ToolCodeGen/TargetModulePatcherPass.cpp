@@ -64,6 +64,7 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include <array>
 
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "luthier-target-module-patcher"
@@ -72,16 +73,35 @@ namespace luthier {
 
 namespace {
 
-/// Per-wave scratch reservation (in bytes) for the injected payloads'
-/// own stack when at least one payload uses dynamic-stack (var-sized
-/// alloca / recursion / indirect calls). Used only in the
-/// (dynamic-app, dynamic-payload) case; static-payload cases use the
-/// payload MFs' actual fixed frame sizes instead.
-static llvm::cl::opt<unsigned> LuthierInstrumentationStackSize(
-    "luthier-instrumentation-stack-size", llvm::cl::init(4096),
-    llvm::cl::desc(
-        "Per-wave scratch reservation (bytes) for the injected payloads' "
-        "own stack when at least one payload uses dynamic stack."));
+/// Byte layout of the extended kernel argument buffer the instrumented
+/// kernel is launched with (see the \c extended_kernarg_abi section of
+/// \c InstrumentedKernelLoaderAndLauncher.h ):
+///   \verbatim
+///   [0 , 8 ) original app kernarg ptr                    (u64)
+///   [8 , 24) instrumentation stack V# of the queue       (4 x u32)
+///   [24, 28) per-wavefront instrumentation stack size    (u32, bytes)
+///   [28, 36) original dispatch packet ptr                (u64)
+///   [40, ..) instrumentation implicit (hidden) arguments
+///   \endverbatim
+/// The first 36 bytes are the kernel's single explicit argument; the hidden
+/// arguments follow at the 8-byte aligned offset after it.
+struct ExtendedKernargABI {
+  static constexpr unsigned AppKernargPtrOffset = 0;
+  static constexpr unsigned InstrStackVSharpOffset = 8;
+  static constexpr unsigned PerWaveInstrStackSizeOffset = 24;
+  static constexpr unsigned OrigDispatchPtrOffset = 28;
+  static constexpr unsigned ExplicitPrefixSize = 36;
+  static constexpr unsigned ImplicitArgsOffset = 40;
+  static_assert(ImplicitArgsOffset == (ExplicitPrefixSize + 7) / 8 * 8,
+                "hidden args start at the 8-byte aligned end of the prefix");
+
+  /// Offsets into the (COV5) hidden argument block.
+  static constexpr unsigned HiddenBlockCountXOffset = 0;
+  static constexpr unsigned HiddenBlockCountYOffset = 4;
+  /// \c hidden_group_size_x (u16), immediately followed by
+  /// \c hidden_group_size_y (u16) and \c hidden_group_size_z (u16).
+  static constexpr unsigned HiddenGroupSizeXOffset = 12;
+};
 
 /// Access-injection tag + explicit-instantiation trick that lets us reach
 /// through \c GCNUserSGPRUsageInfo's private data members. The private
@@ -123,6 +143,17 @@ struct QueuePtrTag {
 };
 template struct PrivateAccessor<QueuePtrTag,
                                 &llvm::GCNUserSGPRUsageInfo::QueuePtr>;
+
+/// \c MachineFrameInfo has no setter for its var-sized-objects flag;
+/// \c stripInstrumentationFrameObjects needs to clear it so a dynamically
+/// sized instrumentation frame doesn't make the original kernel's stack
+/// dynamic.
+struct HasVarSizedObjectsTag {
+  using MemberT = bool llvm::MachineFrameInfo::*;
+  friend MemberT get(HasVarSizedObjectsTag);
+};
+template struct PrivateAccessor<HasVarSizedObjectsTag,
+                                &llvm::MachineFrameInfo::HasVarSizedObjects>;
 
 /// Reaches the \c std::unique_ptr the \c MachineFunctionAnalysis result owns,
 /// so a \c MachineFunction can be handed from one \c FunctionAnalysisManager
@@ -352,32 +383,6 @@ void forceImplicitBufferPtr(llvm::GCNUserSGPRUsageInfo &Info) {
           llvm::GCNUserSGPRUsageInfo::ImplicitBufferPtrID);
 }
 
-/// Map a Luthier \c ScalarValueArgument (the thing the instrumentation
-/// pipeline records as "this payload wanted X") to the AMDGPU user-SGPR
-/// preload it corresponds to, when there is one. Returns \c nullopt for
-/// SVs backed by system SGPRs (workgroup ids), VGPRs (workitem ids), or
-/// non-preload sources.
-static std::optional<llvm::AMDGPUFunctionArgInfo::PreloadedValue>
-userSGPRPreloadForSV(ScalarValueArgument SV) {
-  using PV = llvm::AMDGPUFunctionArgInfo::PreloadedValue;
-  switch (SV) {
-  case WAVEFRONT_PRIVATE_SEGMENT_BUFFER:
-    return PV::PRIVATE_SEGMENT_BUFFER;
-  case IMPLICIT_ARG_BUFFER:
-    return PV::KERNARG_SEGMENT_PTR;
-  case DISPATCH_ID:
-    return PV::DISPATCH_ID;
-  case FLAT_SCRATCH:
-    return PV::FLAT_SCRATCH_INIT;
-  case DISPATCH_PTR:
-    return PV::DISPATCH_PTR;
-  case QUEUE_PTR:
-    return PV::QUEUE_PTR;
-  default:
-    return std::nullopt;
-  }
-}
-
 /// For a given user-SGPR preload, the pair of (flag-flip helper,
 /// \c SIMachineFunctionInfo add method) needed to force-enable it.
 /// Returns a pair of null functions for preloads that aren't user
@@ -483,7 +488,8 @@ struct ForceEnableResult {
   llvm::MCRegister OrigPreloadEndSGPR;
 
   /// True iff \c ST.hasKernargPreload() is true, \c OrigPreloadLength
-  /// was > 0, and the aggregator determined the (new fixed user SGPRs)
+  /// was > 0, and either the caller asked for the preload to always be
+  /// disabled or the aggregator determined the (new fixed user SGPRs)
   /// + (preload) total exceeded \c ST.getMaxNumUserSGPRs(). The
   /// aggregator has already zeroed \c NumKernargPreloadSGPRs — the
   /// caller must emit the \c S_LOAD_DWORD_IMM fallback.
@@ -491,7 +497,7 @@ struct ForceEnableResult {
 };
 
 /// Aggregator that collapses the four historical preload force-enable
-/// sites (top-level user-SGPR walker, \c emitCodeToSetupScratch,
+/// sites (top-level user-SGPR walker, scratch setup,
 /// per-SVA inline switch, kernarg-preload ceiling branch) into one
 /// pass. Clears every \c ArgDescriptor field on \c SIMFI.ArgInfo, zeros
 /// every relevant \c GCNUserSGPRUsageInfo bool + the \c NumUsedUserSGPRs
@@ -522,7 +528,7 @@ static ForceEnableResult forceEnableRequestedUserSGPRPreloads(
     llvm::ArrayRef<std::pair<llvm::AMDGPUFunctionArgInfo::PreloadedValue,
                              llvm::MCRegister>>
         PreloadedArgSnapshot,
-    unsigned OrigPreloadLength) {
+    unsigned OrigPreloadLength, bool AlwaysDisableKernargPreload) {
   using AMDPV = llvm::AMDGPUFunctionArgInfo;
   ForceEnableResult FR;
 
@@ -646,9 +652,12 @@ static ForceEnableResult forceEnableRequestedUserSGPRPreloads(
   //    SGPRs are added below so the system SGPRs land at
   //    \c s[FixedAfterForce + OrigPreloadLength ..], matching the KD's
   //    dispatch-time layout.
+  //    When \p AlwaysDisableKernargPreload is set the block is dropped
+  //    unconditionally.
   if (ST.hasKernargPreload() && OrigPreloadLength > 0) {
     const unsigned NewFixedUserSGPRs = getNumUsedUserSGPRs(Info);
-    if (NewFixedUserSGPRs + OrigPreloadLength > ST.getMaxNumUserSGPRs()) {
+    if (AlwaysDisableKernargPreload ||
+        NewFixedUserSGPRs + OrigPreloadLength > ST.getMaxNumUserSGPRs()) {
       Info.*get(NumKernargPreloadSGPRsTag{}) = 0;
       FR.KernargPreloadDisabled = true;
     } else {
@@ -733,179 +742,25 @@ void disableKernargPreload(llvm::SIMachineFunctionInfo &MFI,
   NumUserSGPRs -= OrigPreloadLength;
 }
 
-/// Emit the per-wave scratch setup the instrumentation needs at the kernel's
-/// entry instruction \p EntryInstr , writing into the SVA held in
-/// \p SVSStorageVGPR .
-///
-/// On targets without architected flat scratch the wave's own scratch base is
-/// not available to an injected payload — the application is free to clobber
-/// the preloaded \c PRIVATE_SEGMENT_BUFFER and \c FLAT_SCRATCH_INIT SGPRs the
-/// moment it is done with them. So the prolog computes the per-wave base
-/// (preloaded pair + \c PRIVATE_SEGMENT_WAVE_BYTE_OFFSET ) and parks it in the
-/// SVA's \c WAVEFRONT_PRIVATE_SEGMENT_BUFFER / \c FLAT_SCRATCH lanes, which is
-/// where \c InjectedPayloadPEIPass and the spilled SVA storage schemes pick it
-/// up. On architected-FS targets the hardware initialises \c FLAT_SCRATCH
-/// directly and there is nothing to do.
-///
-/// There is no stack pointer to compute. Luthier's instrumentation stack is
-/// pinned to offset zero of the wavefront's private segment, so the payload's
-/// \c SGPR32 is a constant (see \c InjectedPayloadPEIPass ) and the SVA
-/// storage schemes reach their emergency slots at absolute offsets 0 and 4.
-/// What moved instead is the *application's* frame, which now starts
-/// \c WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE bytes up; that value is
-/// written into its own SVA lane by \c emitInitialEntryKernelSetup , and
-/// \c RebaseAppScratchAccessesPass adds it to every application scratch
-/// access.
-llvm::Error emitCodeToSetupScratch(llvm::MachineInstr &EntryInstr,
-                                   llvm::MCRegister SVSStorageVGPR,
-                                   const StateValueArraySpecs &Specs) {
-  auto &MF = *EntryInstr.getMF();
-  const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
-  const auto &TII = *ST.getInstrInfo();
-  const auto &TRI = *ST.getRegisterInfo();
-  auto &MFI = *MF.getInfo<llvm::SIMachineFunctionInfo>();
-  // On architected-flat-scratch subtargets (gfx9-CDNA, gfx10.3+, gfx11+,
-  // gfx12) FLAT_SCRATCH_INIT is not a preloaded SGPR — the hardware sets
-  // up the flat-scratch state into the architectural register directly,
-  // so the kernel prolog has no SGPR pair to spill into the SVA. The
-  // matching slot lookup returns nullopt, and the corresponding spill/
-  // restore step must be skipped. \c InjectedPayloadPEIPass already
-  // gates its FrameSpillSlots on this same predicate.
-  const bool ArchitectedFS = ST.hasArchitectedFlatScratch();
-  bool HasFS = ST.enableFlatScratch();
+/// Remove every frame object of the instrumentation function \p MF after it
+/// has been moved into the target module. Injected payloads and their callees
+/// run on the instrumentation stack, a global-memory buffer whose per-wave V#
+/// the kernel prologue sets up, so their frames must not count towards the
+/// private segment size \c AMDGPUResourceUsageAnalysis derives for the
+/// original kernel through the call edges. Frame indices were already
+/// eliminated by \c InjectedPayloadPEIPass , so nothing in the MIR references
+/// the removed objects.
+void stripInstrumentationFrameObjects(llvm::MachineFunction &MF) {
+  llvm::MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (int FI = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd();
+       FI < E; ++FI)
+    if (!MFI.isDeadObjectIndex(FI))
+      MFI.RemoveStackObject(FI);
+  MFI.setStackSize(0);
+  MFI.*get(HasVarSizedObjectsTag{}) = false;
   LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]   emitCodeToSetupScratch MF='"
-             << MF.getName()
-             << "' SVSVGPR=" << llvm::printReg(SVSStorageVGPR, &TRI)
-             << " archFS=" << ArchitectedFS << "\n");
-
-  if (!ArchitectedFS) {
-
-    /// Get the private wave byte offset. The aggregator in
-    /// \c emitInitialEntryKernelSetup installs PSWO up front whenever
-    /// \c RequiresScratchAndStackSetup is true on a non-arch-FS target;
-    /// its absence here is a bug in the caller's \c RequiredPreloads
-    /// computation, not an operating condition to paper over.
-    llvm::MCRegister PSWO = MFI.getPreloadedReg(
-        llvm::AMDGPUFunctionArgInfo::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET);
-    if (!PSWO)
-      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-          "TargetModulePatcherPass: kernel '{0}' requires scratch/stack "
-          "setup on a non-architected-FS target but "
-          "PRIVATE_SEGMENT_WAVE_BYTE_OFFSET was not force-enabled by the "
-          "preload aggregator",
-          MF.getName()));
-
-    auto EmitScratchPSBInit = [&](llvm::MCRegister Lo, llvm::MCRegister Hi,
-                                  uint8_t Lane) {
-      // 1. Spill orig Lo/Hi to the SP/FP spill lanes.
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(Lo)
-          .addImm(Specs.getStackPointerRegSpillLane())
-          .addReg(SVSStorageVGPR);
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(Hi)
-          .addImm(Specs.getFramePointerRegSpillLane())
-          .addReg(SVSStorageVGPR);
-      // 2. Compute per-wave Lo/Hi.
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::S_ADD_U32))
-          .addReg(Lo, llvm::RegState::Define)
-          .addReg(Lo, llvm::RegState::Kill)
-          .addReg(PSWO);
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::S_ADDC_U32))
-          .addReg(Hi, llvm::RegState::Define)
-          .addReg(Hi, llvm::RegState::Kill)
-          .addImm(0);
-      // 3. Save per-wave Lo/Hi to the instrumentation home lanes.
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(Lo)
-          .addImm(Lane)
-          .addReg(SVSStorageVGPR);
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(Hi)
-          .addImm(Lane + 1)
-          .addReg(SVSStorageVGPR);
-      // 4. Restore orig Lo/Hi from the spill lanes.
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_READLANE_B32), Lo)
-          .addReg(SVSStorageVGPR)
-          .addImm(Specs.getStackPointerRegSpillLane());
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_READLANE_B32), Hi)
-          .addReg(SVSStorageVGPR)
-          .addImm(Specs.getFramePointerRegSpillLane());
-    };
-
-    if (!HasFS) {
-      // PSB was force-enabled up front in \c emitInitialEntryKernelSetup 's
-      // post-snapshot user-SGPR block when the scratch-and-stack setup
-      // requires it.
-      llvm::MCRegister PSB = MFI.getPreloadedReg(
-          llvm::AMDGPUFunctionArgInfo::PRIVATE_SEGMENT_BUFFER);
-      if (!PSB)
-        return LUTHIER_MAKE_GENERIC_ERROR(
-            "PRIVATE_SEGMENT_BUFFER preload was not enabled for the "
-            "non-arch-FS buffer-scratch path");
-
-      auto PSBLane = Specs.findArgumentLane(WAVEFRONT_PRIVATE_SEGMENT_BUFFER);
-      if (PSBLane == Specs.argument_lane_end()) {
-        return LUTHIER_MAKE_GENERIC_ERROR(
-            "Non-architected FS target with no FS enabled doesn't have private "
-            "segment enabled for scratch");
-      }
-
-      // PSB initialization.
-      EmitScratchPSBInit(TRI.getSubReg(PSB, llvm::AMDGPU::sub0),
-                         TRI.getSubReg(PSB, llvm::AMDGPU::sub1),
-                         PSBLane->second);
-
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(TRI.getSubReg(PSB, llvm::AMDGPU::sub2))
-          .addImm(PSBLane->second + 2)
-          .addReg(SVSStorageVGPR);
-      (void)llvm::BuildMI(MF.front(), EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32),
-                          SVSStorageVGPR)
-          .addReg(TRI.getSubReg(PSB, llvm::AMDGPU::sub3))
-          .addImm(PSBLane->second + 3)
-          .addReg(SVSStorageVGPR);
-    }
-
-    // FS_INIT was force-enabled up front in the post-snapshot user-SGPR
-    // block when RequiresScratchAndStackSetup was true on a non-arch-FS
-    // target — so it should be available here.
-    llvm::MCRegister FSInit =
-        MFI.getPreloadedReg(llvm::AMDGPUFunctionArgInfo::FLAT_SCRATCH_INIT);
-    if (!FSInit)
-      return LUTHIER_MAKE_GENERIC_ERROR(
-          "FLAT_SCRATCH_INIT preload was not enabled for the non-arch-FS "
-          "target");
-
-    auto FSLane = Specs.findArgumentLane(FLAT_SCRATCH);
-    if (FSLane == Specs.argument_lane_end()) {
-      return LUTHIER_MAKE_GENERIC_ERROR(
-          "Non-architected FS target has not FS enabled");
-    }
-
-    // FS initialization.
-    EmitScratchPSBInit(TRI.getSubReg(FSInit, llvm::AMDGPU::sub0),
-                       TRI.getSubReg(FSInit, llvm::AMDGPU::sub1),
-                       FSLane->second);
-  }
-
-  return llvm::Error::success();
+             << "[TargetModulePatcherPass]   stripped frame objects of '"
+             << MF.getName() << "'\n");
 }
 
 llvm::Error emitCodeToStoreSGPRKernelArg(llvm::MachineInstr &InsertionPoint,
@@ -949,169 +804,6 @@ llvm::Error emitCodeToStoreSGPRKernelArg(llvm::MachineInstr &InsertionPoint,
           .addReg(SVSVGPR);
     }
   }
-  return llvm::Error::success();
-}
-
-/// Emit the extended kernarg buffer expansion at the initial-entry
-/// kernel's entry. Only called when \c IMPLICIT_ARG_BUFFER is in the
-/// aggregate SVA arg set.
-///
-/// The loader has arranged for \c KERNARG_SEGMENT_PTR to point at an
-/// extended kernarg buffer laid out as
-///   \verbatim
-///   [app_kernarg_ptr : 64][impl_args ...]
-///   \endverbatim
-/// (implicit args packed inline immediately after the first 8 bytes).
-/// Two shapes depending on whether the app kernel has an
-/// explicit kernarg pointer at all:
-///
-///  * If the app kernel's IR takes a first kernarg (i64 pointer):
-///    save \c KERNARG_SEGMENT_PTR through two free SVA lanes,
-///    \c S_ADD it by 8 in place to derive the impl-args base
-///    pointer, \c V_WRITELANE that pointer into the
-///    IMPLICIT_ARG_BUFFER SVA lanes, restore \c KERNARG_SEGMENT_PTR
-///    from the saved SVA lanes, then \c S_LOAD_DWORDX2 the first 8
-///    bytes of the extended buffer back into \c KERNARG_SEGMENT_PTR
-///    so the app kernel prolog reads the app's original kernarg
-///    address from that SGPR pair.
-///
-///  * If the app kernel has no explicit kernarg (\c KernelF.arg_size
-///    is 0): the extended kernarg is just impl args starting at
-///    offset 0. \c KERNARG_SEGMENT_PTR is already the impl-args
-///    base — copy its two halves directly into the SVA lanes with
-///    no arithmetic, no save/restore, and no \c S_LOAD. The app
-///    kernel doesn't consume \c KERNARG_SEGMENT_PTR, so its final
-///    value is clobbered.
-llvm::Error emitKernargBufferExpansion(llvm::MachineInstr &EntryInstr,
-                                       llvm::MCRegister SVSStorageVGPR,
-                                       const StateValueArraySpecs &Specs,
-                                       bool HasAppKernarg) {
-  auto &MF = *EntryInstr.getMF();
-  auto &MFI = *MF.getInfo<llvm::SIMachineFunctionInfo>();
-  const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
-  const auto &TII = *ST.getInstrInfo();
-  const auto &TRI = *ST.getRegisterInfo();
-  auto &MBB = *EntryInstr.getParent();
-
-  llvm::MCRegister KernargPtr =
-      MFI.getPreloadedReg(llvm::AMDGPUFunctionArgInfo::KERNARG_SEGMENT_PTR);
-  if (!KernargPtr)
-    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-        "TargetModulePatcherPass: kernel '{0}' needs IMPLICIT_ARG_BUFFER "
-        "kernarg expansion but KERNARG_SEGMENT_PTR was not enabled",
-        MF.getName()));
-
-  auto ImplLane = Specs.findArgumentLane(IMPLICIT_ARG_BUFFER);
-  if (ImplLane == Specs.argument_lane_end())
-    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-        "TargetModulePatcherPass: kernel '{0}' gated on IMPLICIT_ARG_BUFFER "
-        "but the SVA specs did not assign it a lane",
-        MF.getName()));
-
-  llvm::DebugLoc DL;
-  llvm::MCRegister KernSub0 = TRI.getSubReg(KernargPtr, llvm::AMDGPU::sub0);
-  llvm::MCRegister KernSub1 = TRI.getSubReg(KernargPtr, llvm::AMDGPU::sub1);
-
-  if (!HasAppKernarg) {
-    // Extended kernarg is just impl args starting at offset 0.
-    // KERNARG_SEGMENT_PTR already IS the impl-args base pointer.
-    LLVM_DEBUG(luthier::dbgs()
-               << "[TargetModulePatcherPass]     emitKernargBufferExpansion "
-                  "MF='"
-               << MF.getName() << "' KernargPtr="
-               << llvm::printReg(KernargPtr, &TRI) << " (no app kernarg)"
-               << " ImplLaneBase=" << static_cast<unsigned>(ImplLane->second)
-               << "\n");
-    (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                        TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-        .addReg(KernSub0)
-        .addImm(ImplLane->second + 0)
-        .addReg(SVSStorageVGPR);
-    (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                        TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-        .addReg(KernSub1)
-        .addImm(ImplLane->second + 1)
-        .addReg(SVSStorageVGPR);
-    return llvm::Error::success();
-  }
-
-  // App-has-kernargs path. Save KERNARG_SEGMENT_PTR into the
-  // dedicated stack-pointer and frame-pointer spill lanes (SVA lanes
-  // 0 and 1 — reserved by \c StateValueArraySpecs for exactly this
-  // "save app-live SGPR across setup" pattern). Lane 2 is the
-  // instrumentation stack-pointer store slot and is used by
-  // \c emitCodeToSetupScratch; leave it alone here.
-  const uint8_t SPSpillLane = Specs.getStackPointerRegSpillLane();
-  const uint8_t FPSpillLane = Specs.getFramePointerRegSpillLane();
-
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]     emitKernargBufferExpansion "
-                "MF='"
-             << MF.getName()
-             << "' KernargPtr=" << llvm::printReg(KernargPtr, &TRI)
-             << " SaveLanes=" << SPSpillLane << "," << FPSpillLane
-             << " ImplLaneBase=" << ImplLane->second << "\n");
-
-  // 1. Save KERNARG_SEGMENT_PTR's two halves into the SP + FP spill
-  //    lanes.
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-      .addReg(KernSub0)
-      .addImm(SPSpillLane)
-      .addReg(SVSStorageVGPR);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-      .addReg(KernSub1)
-      .addImm(FPSpillLane)
-      .addReg(SVSStorageVGPR);
-
-  // 2. KERNARG_SEGMENT_PTR += 8 in place — the pair now holds the
-  //    impl-args base pointer.
-  (void)llvm::BuildMI(MBB, EntryInstr, DL, TII.get(llvm::AMDGPU::S_ADD_U32),
-                      KernSub0)
-      .addReg(KernSub0)
-      .addImm(8);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL, TII.get(llvm::AMDGPU::S_ADDC_U32),
-                      KernSub1)
-      .addReg(KernSub1)
-      .addImm(0);
-
-  // 3. Write the impl-args base into IMPLICIT_ARG_BUFFER SVA lanes.
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-      .addReg(KernSub0)
-      .addImm(ImplLane->second + 0)
-      .addReg(SVSStorageVGPR);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageVGPR)
-      .addReg(KernSub1)
-      .addImm(ImplLane->second + 1)
-      .addReg(SVSStorageVGPR);
-
-  // 4. Restore KERNARG_SEGMENT_PTR from the SP + FP spill lanes.
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_READLANE_B32), KernSub0)
-      .addReg(SVSStorageVGPR)
-      .addImm(SPSpillLane);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::V_READLANE_B32), KernSub1)
-      .addReg(SVSStorageVGPR)
-      .addImm(FPSpillLane);
-
-  // 5. Load app_kernarg_ptr (bytes +0..+7) INTO KernargPtr itself.
-  //    S_LOAD reads SBASE before writing SDST, so SBASE == SDST is
-  //    well-defined. Wait on the load before the SVA-arg loop (which
-  //    reads KernargPtr) and the app prolog run.
-  unsigned EncodedOffset0 =
-      llvm::AMDGPU::convertSMRDOffsetUnits(ST, /*ByteOffset=*/0);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL,
-                      TII.get(llvm::AMDGPU::S_LOAD_DWORDX2_IMM), KernargPtr)
-      .addReg(KernargPtr)
-      .addImm(EncodedOffset0)
-      .addImm(/*cpol=*/0);
-  (void)llvm::BuildMI(MBB, EntryInstr, DL, TII.get(llvm::AMDGPU::S_WAITCNT))
-      .addImm(0);
-
   return llvm::Error::success();
 }
 
@@ -2464,90 +2156,49 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
   return llvm::Error::success();
 }
 
-/// Map a \c ScalarValueArgument to the AMDGPU
-/// \c PreloadedValue that supplies its bits from the HSA kernarg preload.
-/// Returns \c std::nullopt for SVA entries that have no kernarg source
-/// (e.g., USER_ARG_PTR / IMPLICIT_ARG_BUFFER, which are filled in
-/// elsewhere). Used by the initial-entry-kernel setup to find the source
-/// SGPR for each requested kernarg spill.
+/// Map a \c ScalarValueArgument to the AMDGPU \c PreloadedValue that supplies
+/// its bits as a hardware preload. Returns \c std::nullopt for SVA entries
+/// whose value the initial-entry kernel prologue computes out of the extended
+/// kernarg buffer instead:
+///  * \c IMPLICIT_ARG_BUFFER is the extended kernarg pointer offset to the
+///    instrumentation implicit args;
+///  * \c DISPATCH_PTR is the *original* dispatch packet the launcher passes in
+///    the extended kernarg buffer, not the hardware-preloaded one (which
+///    points at the instrumented dispatch packet).
 static std::optional<llvm::AMDGPUFunctionArgInfo::PreloadedValue>
 preloadedValueForSVA(ScalarValueArgument SA) {
   switch (SA) {
-  case DISPATCH_ID:
-    return llvm::AMDGPUFunctionArgInfo::DISPATCH_ID;
-  case FLAT_SCRATCH:
-    return llvm::AMDGPUFunctionArgInfo::FLAT_SCRATCH_INIT;
-  case DISPATCH_PTR:
-    return llvm::AMDGPUFunctionArgInfo::DISPATCH_PTR;
-  case QUEUE_PTR:
-    return llvm::AMDGPUFunctionArgInfo::QUEUE_PTR;
-  case WORKGROUP_ID_X:
-    return llvm::AMDGPUFunctionArgInfo::WORKGROUP_ID_X;
-  case WORKGROUP_ID_Y:
-    return llvm::AMDGPUFunctionArgInfo::WORKGROUP_ID_Y;
-  case WORKGROUP_ID_Z:
-    return llvm::AMDGPUFunctionArgInfo::WORKGROUP_ID_Z;
-  case WORKITEM_ID_X:
-    return llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_X;
-  case WORKITEM_ID_Y:
-    return llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_Y;
-  case WORKITEM_ID_Z:
-    return llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_Z;
   case IMPLICIT_ARG_BUFFER:
+  case DISPATCH_PTR:
     return std::nullopt;
+  case DISPATCH_ID:
+    return ScalarValueArgumentInfo<DISPATCH_ID>::PreloadEnumVal;
+  case QUEUE_PTR:
+    return ScalarValueArgumentInfo<QUEUE_PTR>::PreloadEnumVal;
+  case WORKGROUP_ID_X:
+    return ScalarValueArgumentInfo<WORKGROUP_ID_X>::PreloadEnumVal;
+  case WORKGROUP_ID_Y:
+    return ScalarValueArgumentInfo<WORKGROUP_ID_Y>::PreloadEnumVal;
+  case WORKGROUP_ID_Z:
+    return ScalarValueArgumentInfo<WORKGROUP_ID_Z>::PreloadEnumVal;
   }
-  static_assert(SCALAR_VALUE_ARGUMENT_LAST == WORKITEM_ID_Z,
+  static_assert(SCALAR_VALUE_ARGUMENT_LAST == WORKGROUP_ID_Z,
                 "add case to preloadedValueForSVA");
   return std::nullopt;
 }
 
-/// Per-target-kernel preamble info computed inline from IPIP, SVLocations,
-/// and each payload MF's frame info. Replaces the fields of
-/// \c FunctionPreambleDescriptor::KernelPreambleSpecs that the patcher
-/// actually reads: the "any attached payload needs scratch" flag and the
-/// union of ScalarValueArguments the attached payloads request.
-struct SVAScratchSetupInfo {
-  bool RequiresScratchAndStackSetup{false};
-  /// Set if any attached payload MF has var-sized stack objects
-  /// (\c MachineFrameInfo::hasVarSizedObjects), or if the callgraph was not
-  /// fully recovered so some payload's frame is not visible at all. Either way
-  /// the instrumentation's private segment size cannot be derived from the
-  /// payloads and falls back to the \c -luthier-instrumentation-stack-size
-  /// budget.
-  bool PayloadStackSizeIsUnknown{false};
-  /// Maximum static frame size across all attached payload MFs
-  /// (\c MachineFrameInfo::getStackSize).
-  unsigned PayloadMaxFixedStackSize{0};
-
-  /// Bytes at the bottom of each work-item's private segment reserved for the
-  /// instrumentation, and therefore the displacement
-  /// \c RebaseAppScratchAccessesPass adds to every application scratch
-  /// access. This is the value that lands in the SVA's
-  /// \c WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE lane.
-  ///
-  /// It covers the two emergency slots the SVA storage schemes and the
-  /// V0-courier handoff protocol use (\c InstrumentationSlotsReservation )
-  /// plus whatever the payloads' own frames need on top.
-  [[nodiscard]] unsigned getInstrPrivateSegmentSize() const {
-    const unsigned PayloadBudget =
-        PayloadStackSizeIsUnknown
-            ? static_cast<unsigned>(LuthierInstrumentationStackSize)
-            : PayloadMaxFixedStackSize;
-    return PayloadBudget + InstrumentationSlotsReservation;
-  }
+/// Per-target-kernel preamble info computed from IPIP and the payloads'
+/// side-effects: the union of \c ScalarValueArgument s the attached payloads
+/// request, and the hidden (implicit) kernel arguments they consume.
+struct SVAKernelSetupInfo {
   llvm::SmallDenseSet<ScalarValueArgument, 8> RequestedKernelArguments{};
   llvm::SmallDenseSet<amdgpu::hsamd::ValueKind, 32>
       ImplicitArgsExplicitlyRequested{};
-
-  [[nodiscard]] bool usesSVA() const {
-    return RequiresScratchAndStackSetup || !RequestedKernelArguments.empty();
-  }
 };
 
 /// Fold every injected-payload function targeting \p KernelMF into a
-/// single \c SVAScratchSetupInfo describing what the kernel's prologue must
-/// set up: scratch/stack enablement (per \c InjectedPayloadPEIPass's
-/// rule) and the union of \c ScalarValueArgument sources the payloads
+/// single \c SVAKernelSetupInfo describing the union of
+/// \c ScalarValueArgument sources and hidden kernel arguments the payloads
 /// request. Payloads targeting a different MF are skipped.
 ///
 /// The target module only ever carries one initial-entry-point kernel
@@ -2555,23 +2206,20 @@ struct SVAScratchSetupInfo {
 /// and prologue emission is only meaningful there — device-function
 /// target MFs never get a kernel prologue. Callers pass that single
 /// kernel MF in and receive the prologue spec for it.
-SVAScratchSetupInfo
+SVAKernelSetupInfo
 computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
                                  llvm::Module &IModule,
                                  llvm::FunctionAnalysisManager &IFAM,
                                  const InjectedPayloadAndInstPoint &IPIP,
-                                 const SVStorageAndLoadLocations &SVLocations,
                                  const IPPredicatedLiveness &IPLiveness) {
-  SVAScratchSetupInfo Info;
+  SVAKernelSetupInfo Info;
 
   // Partial-callgraph fallback. When the prototype callgraph isn't
   // fully recovered, some payloads/trace functions may be reached via
   // unresolved edges and their side-effects aren't visible in the
-  // per-payload scan below. Conservatively force every implicit-arg
-  // pointer on: request IMPLICIT_ARG_BUFFER (drives the kernarg
-  // buffer expansion) and mark every impl-arg opt-out attr for
-  // clearing on the instrumented kernel, so the AMDGPUAttributor
-  // can't drop any of them.
+  // per-payload scan below. Conservatively request every SVA and mark every
+  // impl-arg opt-out attr for clearing on the instrumented kernel, so the
+  // AMDGPUAttributor can't drop any of them.
   if (!IPLiveness.isFullyDiscovered()) {
     LLVM_DEBUG(luthier::dbgs()
                << "[TargetModulePatcherPass]     "
@@ -2580,11 +2228,9 @@ computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
                << KernelMF.getName() << "'\n");
     for (std::underlying_type_t<ScalarValueArgument> I =
              SCALAR_VALUE_ARGUMENT_FIRST;
-         I <= SCALAR_VALUE_ARGUMENT_LAST; ++I) {
-      auto SA = static_cast<ScalarValueArgument>(I);
-      if (SA != WAVEFRONT_PRIVATE_SEGMENT_BUFFER && SA != FLAT_SCRATCH)
-        Info.RequestedKernelArguments.insert(SA);
-    }
+         I <= SCALAR_VALUE_ARGUMENT_LAST; ++I)
+      Info.RequestedKernelArguments.insert(
+          static_cast<ScalarValueArgument>(I));
     for (auto Attr : {amdgpu::hsamd::ValueKind::HiddenHostcallBuffer,
                       amdgpu::hsamd::ValueKind::HiddenHeapV1,
                       amdgpu::hsamd::ValueKind::HiddenMultiGridSyncArg,
@@ -2593,18 +2239,6 @@ computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
                       amdgpu::hsamd::ValueKind::HiddenQueuePtr,
                       amdgpu::hsamd::ValueKind::HiddenPrintfBuffer})
       Info.ImplicitArgsExplicitlyRequested.insert(Attr);
-    // \c emitPartialCallgraphSVSHandoffWraps will inject \c handOffSVA /
-    // \c pickOffSVA around every runtime-resolved terminator in this
-    // kernel, and each site uses the emergency slots at the bottom of the
-    // wavefront's private segment for the \c VGPR0 courier (spill/reload of
-    // the app V0). Force scratch/stack setup on so
-    // \c emitInitialEntryKernelSetup installs the per-wave flat-scratch base
-    // the spilled SVA storage schemes install into \c FLAT_SCR .
-    Info.RequiresScratchAndStackSetup = true;
-    // Payload frames reached over unresolved edges are invisible to the scan
-    // below, so the instrumentation's private segment size cannot be derived
-    // from them.
-    Info.PayloadStackSizeIsUnknown = true;
   }
 
   for (llvm::Function &PayloadFn : IModule) {
@@ -2616,25 +2250,6 @@ computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
     if (AppMI->getMF() != &KernelMF)
       continue;
 
-    // Mirror InjectedPayloadPEIPass's RequiresScratchAndStackSetup rule:
-    //   * SVA storage for this IP is spilled (load VGPR unavailable), OR
-    //   * the payload MF itself has stack objects or calls.
-    if (const auto *LoadPlan =
-            SVLocations.getStateValueArrayLoadPlanForInstPoint(*AppMI))
-      if (!LoadPlan->StateValueArrayLoadVGPR)
-        Info.RequiresScratchAndStackSetup = true;
-    if (auto *MFRes =
-            IFAM.getCachedResult<llvm::MachineFunctionAnalysis>(PayloadFn)) {
-      const llvm::MachineFrameInfo &MFI = MFRes->getMF().getFrameInfo();
-      if (MFI.hasStackObjects() || MFI.hasCalls())
-        Info.RequiresScratchAndStackSetup = true;
-      if (MFI.hasVarSizedObjects())
-        Info.PayloadStackSizeIsUnknown = true;
-      Info.PayloadMaxFixedStackSize =
-          std::max<unsigned>(Info.PayloadMaxFixedStackSize,
-                             static_cast<unsigned>(MFI.getStackSize()));
-    }
-
     // Union the payload's requested SVA scalar-value arguments and
     // its transitively-used implicit args into the kernel's entry
     // set.
@@ -2645,55 +2260,217 @@ computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
     for (amdgpu::hsamd::ValueKind Attr : SE.implicit_args())
       Info.ImplicitArgsExplicitlyRequested.insert(Attr);
   }
-  // The scratch/stack setup path in \c emitCodeToSetupScratch consumes
-  // PSB and FLAT_SCRATCH_INIT — one of them per branch on the target's
-  // FS mode — so record those SVs alongside the payload's own reads.
-  // This lets \c forceEnableRequestedUserSGPRPreloads make ONE pass over
-  // the SV set and force-enable every user-SGPR preload the downstream
-  // emit steps need, rather than each emit step force-enabling its own.
-  if (Info.RequiresScratchAndStackSetup) {
-    const auto &ST = KernelMF.getSubtarget<llvm::GCNSubtarget>();
-    if (!ST.hasArchitectedFlatScratch()) {
-      Info.RequestedKernelArguments.insert(FLAT_SCRATCH);
-      if (!ST.enableFlatScratch())
-        Info.RequestedKernelArguments.insert(WAVEFRONT_PRIVATE_SEGMENT_BUFFER);
-    }
-  }
   return Info;
 }
 
-/// Emit the initial-entry kernel's SVA preamble at its first instruction:
-/// per-wave scratch/stack setup (when requested) plus an
-/// \c emitCodeToStoreSGPRKernelArg for each \c ScalarValueArgument in
-/// \c KernelInfo.RequestedKernelArguments. The SVA storage register for
-/// the entry MBB comes from \c SVLocations.
+/// Rewrite the initial-entry kernel's IR signature and attributes so that
+/// \c AMDGPUAsmPrinter emits the kernel descriptor and metadata of the
+/// extended kernel argument ABI (see \c ExtendedKernargABI ):
+///  * arg 0 becomes a \c byref([36 x i8]) \c align(8) record, i.e. the
+///    explicit prefix of the extended kernarg buffer, which puts the hidden
+///    arguments at \c alignTo(36, 8) == 40;
+///  * every \c amdgpu-no-<hidden arg> attr the payloads need is cleared, and
+///    the hidden-argument block is always emitted.
+llvm::Error
+applyExtendedKernargABIToKernelSignature(llvm::Function &KernelF,
+                                         const SVAKernelSetupInfo &Info) {
+  if (KernelF.arg_size() < 1)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "TargetModulePatcherPass: kernel '{0}' has no kernarg buffer "
+        "parameter; CodeDiscoveryPass must always synthesize one",
+        KernelF.getName()));
+  llvm::LLVMContext &Ctx = KernelF.getContext();
+  llvm::Argument &Arg0 = *KernelF.arg_begin();
+  Arg0.removeAttr(llvm::Attribute::ByRef);
+  Arg0.removeAttr(llvm::Attribute::Alignment);
+  llvm::AttrBuilder AB(Ctx);
+  AB.addByRefAttr(llvm::ArrayType::get(llvm::Type::getInt8Ty(Ctx),
+                                       ExtendedKernargABI::ExplicitPrefixSize));
+  AB.addAlignmentAttr(llvm::Align(8));
+  Arg0.addAttrs(AB);
+
+  // The instrumentation implicit args are always present: the prologue reads
+  // the dispatch's block counts and group sizes out of them.
+  KernelF.removeFnAttr("amdgpu-no-implicitarg-ptr");
+  KernelF.removeFnAttr("amdgpu-implicitarg-num-bytes");
+
+  for (amdgpu::hsamd::ValueKind Attr : Info.ImplicitArgsExplicitlyRequested) {
+    LLVM_DEBUG(luthier::dbgs()
+               << "[TargetModulePatcherPass]       clearing fn-attr for "
+                  "ValueKind="
+               << static_cast<unsigned>(Attr) << " on kernel '"
+               << KernelF.getName() << "'\n");
+    switch (Attr) {
+    case amdgpu::hsamd::ValueKind::HiddenHostcallBuffer:
+      KernelF.removeFnAttr("amdgpu-no-hostcall-ptr");
+      break;
+    case amdgpu::hsamd::ValueKind::HiddenHeapV1:
+      KernelF.removeFnAttr("amdgpu-no-heap-ptr");
+      break;
+    case amdgpu::hsamd::ValueKind::HiddenMultiGridSyncArg:
+      KernelF.removeFnAttr("amdgpu-no-multigrid-sync-arg");
+      break;
+    case amdgpu::hsamd::ValueKind::HiddenDefaultQueue:
+      KernelF.removeFnAttr("amdgpu-no-default-queue");
+      break;
+    case amdgpu::hsamd::ValueKind::HiddenCompletionAction:
+      KernelF.removeFnAttr("amdgpu-no-completion-action");
+      break;
+    case amdgpu::hsamd::ValueKind::HiddenQueuePtr:
+      // \c hidden_queue_ptr is a hidden kernarg the launcher writes
+      // into the extended kernarg buffer — payloads consume it via
+      // kernarg-load at its metadata-declared offset, not via a
+      // preloaded SGPR. Force-enabling the QueuePtr HW preload here
+      // would shift every subsequent user SGPR. Only the fn-attr clear is
+      // needed so the streamer emits the metadata record.
+      KernelF.removeFnAttr("amdgpu-no-queue-ptr");
+      break;
+    default:
+      break;
+    }
+  }
+  return llvm::Error::success();
+}
+
+/// The SGPRs the initial-entry kernel prologue computes in. See
+/// \c pickPrologueTempSGPRs .
+struct PrologueTempSGPRs {
+  /// Instrumentation stack V# (queue's, then the wavefront's).
+  llvm::MCRegister VSharp;
+  /// Implicit-arg \c hidden_block_count_x / \c hidden_block_count_y .
+  llvm::MCRegister BlockCount;
+  /// Implicit-arg dwords holding \c hidden_group_size_{x|y<<16} and
+  /// \c hidden_group_size_z .
+  llvm::MCRegister GroupSize;
+  /// Original application kernarg pointer.
+  llvm::MCRegister AppKernarg;
+  /// Original dispatch packet pointer.
+  llvm::MCRegister OrigDispatchPtr;
+  /// Per-wavefront instrumentation stack size.
+  llvm::MCRegister PerWaveStackSize;
+  /// Scalar scratch registers.
+  std::array<llvm::MCRegister, 6> T;
+};
+
+/// Pick the SGPRs the initial-entry kernel prologue computes in. At kernel
+/// entry every SGPR that is not a hardware preload holds an undefined value,
+/// so any SGPR that is neither a post-aggregator preload position
+/// ( \p NewPositions ), nor a position the application expects a preload in
+/// ( \p Snapshot , written by the restore moves), nor inside the original
+/// kernarg-preload destination range can be used without saving it. The
+/// temps are laid out as one contiguous block placed above every one of
+/// those registers, aligned to 4 so the V# lands in an \c SGPR_128 tuple.
+llvm::Expected<PrologueTempSGPRs> pickPrologueTempSGPRs(
+    const llvm::MachineFunction &MF,
+    llvm::ArrayRef<std::pair<llvm::AMDGPUFunctionArgInfo::PreloadedValue,
+                             llvm::MCRegister>>
+        NewPositions,
+    llvm::ArrayRef<std::pair<llvm::AMDGPUFunctionArgInfo::PreloadedValue,
+                             llvm::MCRegister>>
+        Snapshot,
+    const ForceEnableResult &FR) {
+  const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
+  const auto &TRI = *ST.getRegisterInfo();
+  // One past the highest SGPR index that must not be touched.
+  unsigned FirstFree = 0;
+  const unsigned NumSGPRs = ST.getAddressableNumSGPRs();
+  auto Exclude = [&](llvm::MCRegister R) {
+    if (!R)
+      return;
+    for (unsigned I = 0; I < NumSGPRs; ++I)
+      if (TRI.regsOverlap(llvm::MCRegister::from(llvm::AMDGPU::SGPR0 + I), R))
+        FirstFree = std::max(FirstFree, I + 1);
+  };
+  for (const auto &[PV, R] : NewPositions)
+    Exclude(R);
+  for (const auto &[PV, R] : Snapshot)
+    Exclude(R);
+  Exclude(FR.OrigPreloadEndSGPR);
+
+  constexpr unsigned NumTemps = 19;
+  const unsigned Base = llvm::alignTo(FirstFree, 4);
+  if (Base + NumTemps > NumSGPRs)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "TargetModulePatcherPass: kernel '{0}' has no room for the {1} "
+        "prologue temporary SGPRs above s{2}",
+        MF.getName(), NumTemps, Base));
+
+  auto S = [&](unsigned I) {
+    return llvm::MCRegister::from(llvm::AMDGPU::SGPR0 + Base + I);
+  };
+  auto Tuple = [&](unsigned I, const llvm::TargetRegisterClass &RC) {
+    return TRI.getMatchingSuperReg(S(I), llvm::AMDGPU::sub0, &RC);
+  };
+  PrologueTempSGPRs Out;
+  Out.VSharp = Tuple(0, llvm::AMDGPU::SGPR_128RegClass);
+  Out.BlockCount = Tuple(4, llvm::AMDGPU::SGPR_64RegClass);
+  Out.GroupSize = Tuple(6, llvm::AMDGPU::SGPR_64RegClass);
+  Out.AppKernarg = Tuple(8, llvm::AMDGPU::SGPR_64RegClass);
+  Out.OrigDispatchPtr = Tuple(10, llvm::AMDGPU::SGPR_64RegClass);
+  Out.PerWaveStackSize = S(12);
+  for (unsigned I = 0; I < Out.T.size(); ++I)
+    Out.T[I] = S(13 + I);
+  if (!Out.VSharp || !Out.BlockCount || !Out.GroupSize || !Out.AppKernarg ||
+      !Out.OrigDispatchPtr)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "TargetModulePatcherPass: failed to form the prologue temporary SGPR "
+        "tuples of kernel '{0}' at s{1}",
+        MF.getName(), Base));
+  return Out;
+}
+
+/// Emit the initial-entry kernel's prologue at its first instruction.
+///
+/// The kernel is launched with the extended kernel argument buffer described
+/// by \c ExtendedKernargABI :
+///   \verbatim
+///   [0 , 8 ) original app kernarg ptr                    (u64)
+///   [8 , 24) instrumentation stack V# of the queue       (4 x u32)
+///   [24, 28) per-wavefront instrumentation stack size    (u32)
+///   [28, 36) original dispatch packet ptr                (u64)
+///   [40, ..) instrumentation implicit (hidden) arguments
+///   \endverbatim
+/// The prologue:
+///  1. loads the queue's instrumentation stack V#, offsets its base by
+///     <tt>(flatBlockID * wavesPerBlock + waveInBlock) * perWaveSize</tt>, and
+///     stores the result (the current wavefront's instrumentation stack V#) in
+///     the SVA's buffer resource store lanes;
+///  2. on absolute flat scratch targets, computes the wave's flat scratch base
+///     (\c FLAT_SCRATCH_INIT + \c PRIVATE_SEGMENT_WAVE_BYTE_OFFSET ) and
+///     stores it in the SVA's flat scratch store lanes;
+///  3. stores every requested \c ScalarValueArgument in its SVA lanes (the
+///     original dispatch packet for \c DISPATCH_PTR, and the extended kernarg
+///     pointer + 40 for \c IMPLICIT_ARG_BUFFER );
+///  4. restores the application's preloaded SGPRs/VGPRs to the positions the
+///     lifted kernel body reads them from, replacing the kernarg segment
+///     pointer with the original app kernarg pointer and the dispatch pointer
+///     with the original dispatch packet;
+///  5. replaces the hardware kernarg preload (which would read the extended
+///     buffer) with manual loads off the original app kernarg pointer.
 ///
 /// Called once per pass — only the target module's initial-entry-point
-/// kernel gets a prologue; other target functions (device functions the
-/// kernel calls) never need this setup, so the caller only invokes this
-/// when the initial entry point is a kernel.
+/// kernel gets a prologue.
 llvm::Error
 emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
-                            const SVAScratchSetupInfo &KernelInfo,
+                            const SVAKernelSetupInfo &KernelInfo,
                             const SVStorageAndLoadLocations &SVLocations,
                             const StateValueArraySpecs &Specs) {
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] "
                                 "emitInitialEntryKernelSetup for kernel '"
                              << KernelMF.getName() << "'\n");
-  if (!KernelInfo.usesSVA()) {
-    LLVM_DEBUG(luthier::dbgs()
-               << "[TargetModulePatcherPass]   kernel '" << KernelMF.getName()
-               << "' does not use SVA, skipping\n");
-    return llvm::Error::success();
-  }
+  llvm::Function &KernelF = KernelMF.getFunction();
+
+  // The kernel is always launched with the extended kernarg buffer, so its
+  // descriptor and metadata must describe it regardless of whether any
+  // instrumentation reaches it.
+  LUTHIER_RETURN_ON_ERROR(
+      applyExtendedKernargABIToKernelSignature(KernelF, KernelInfo));
+
   if (KernelMF.empty())
     return LUTHIER_MAKE_GENERIC_ERROR(
         llvm::formatv("TargetModulePatcherPass: kernel '{0}' has no MBBs; "
                       "cannot insert SVA setup",
                       KernelMF.getName()));
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]   kernel '" << KernelMF.getName()
-             << "' uses SVA; setup begin\n");
   llvm::MachineBasicBlock &EntryMBB = KernelMF.front();
   if (EntryMBB.empty())
     return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
@@ -2704,17 +2481,27 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
 
   llvm::ArrayRef<StateValueStorageSegment> EntrySegments =
       SVLocations.getStorageIntervals(EntryMBB);
-  if (EntrySegments.empty())
-    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-        "TargetModulePatcherPass: kernel '{0}' has no SVA storage "
-        "segment at entry; SV-load-locations analysis is inconsistent",
-        KernelMF.getName()));
+  if (EntrySegments.empty()) {
+    if (!KernelInfo.RequestedKernelArguments.empty())
+      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+          "TargetModulePatcherPass: kernel '{0}' has no SVA storage "
+          "segment at entry; SV-load-locations analysis is inconsistent",
+          KernelMF.getName()));
+    LLVM_DEBUG(luthier::dbgs()
+               << "[TargetModulePatcherPass]   kernel '" << KernelMF.getName()
+               << "' has no SVA storage at entry, skipping prologue\n");
+    return llvm::Error::success();
+  }
   const StateValueArrayStorage &EntrySVS = EntrySegments.front().getSVS();
   llvm::MCRegister EntrySVSStorageReg = EntrySVS.getStateValueStorageReg();
-  const auto *TRI0 = KernelMF.getSubtarget().getRegisterInfo();
+
+  auto &ST = KernelMF.getSubtarget<llvm::GCNSubtarget>();
+  const auto &TRI = *ST.getRegisterInfo();
+  const auto &TII = *ST.getInstrInfo();
+  const llvm::DebugLoc DL;
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]     entry SVS storage reg="
-             << llvm::printReg(EntrySVSStorageReg, TRI0) << "\n");
+             << llvm::printReg(EntrySVSStorageReg, &TRI) << "\n");
 
   // Setup VGPR: SVA construction always happens in a VGPR (WRITELANE /
   // READLANE are how args flow in/out). Prefer the SVS analysis's
@@ -2724,7 +2511,7 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   // or an AGPR (non-\c VGPR_32RegClass reg), fall back to \c VGPR3
   // and, at the tail, emit a move into the permanent storage via
   // \c EntrySVS.emitCodeToStoreSVA. V3 is dead at kernel entry across
-  // every supported target.
+  // every supported target (the workitem IDs occupy at most V0-V2).
   llvm::MCRegister SVSStorageReg;
   bool SetupIsFinalStorage;
   if (EntrySVSStorageReg &&
@@ -2737,10 +2524,42 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   }
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]     setup SVA VGPR="
-             << llvm::printReg(SVSStorageReg, TRI0)
+             << llvm::printReg(SVSStorageReg, &TRI)
              << (SetupIsFinalStorage ? " (== final storage)"
                                      : " (V3; moved to final at tail)")
              << "\n");
+
+  auto WriteLane = [&](llvm::MCRegister Src, unsigned Lane) {
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                        TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageReg)
+        .addReg(Src)
+        .addImm(Lane)
+        .addReg(SVSStorageReg);
+  };
+  auto SOP2 = [&](unsigned Opc, llvm::MCRegister Dst, llvm::MCRegister Src0,
+                  auto Src1) {
+    auto MIB = llvm::BuildMI(EntryMBB, EntryInstr, DL, TII.get(Opc), Dst)
+                   .addReg(Src0);
+    if constexpr (std::is_same_v<decltype(Src1), llvm::MCRegister>)
+      MIB.addReg(Src1);
+    else
+      MIB.addImm(Src1);
+  };
+  auto SLoad = [&](unsigned Opc, llvm::MCRegister Dst, llvm::MCRegister Base,
+                   unsigned ByteOffset) {
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL, TII.get(Opc), Dst)
+        .addReg(Base)
+        .addImm(llvm::AMDGPU::convertSMRDOffsetUnits(ST, ByteOffset))
+        .addImm(/*cpol=*/0);
+  };
+  auto SMov = [&](llvm::MCRegister Dst, llvm::MCRegister Src) {
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                        TII.get(llvm::AMDGPU::S_MOV_B32), Dst)
+        .addReg(Src);
+  };
+  auto Sub = [&](llvm::MCRegister R, unsigned Channel) {
+    return TRI.getSubReg(R, llvm::SIRegisterInfo::getSubRegFromChannel(Channel));
+  };
 
   // Snapshot every preloaded arg's physical position BEFORE the
   // aggregator below tears the ArgInfo down and re-materializes at
@@ -2757,158 +2576,194 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
       PreloadedArgSnapshot.push_back({PV, R});
   }
 
-  // Compute stack setup inputs up front so we can decide whether the
-  // aggregator needs to force-enable PSS (dynamic stack) or PSWO (non-
-  // arch-FS scratch base).
-  auto &ST = KernelMF.getSubtarget<llvm::GCNSubtarget>();
-  const auto &SITRI = *ST.getRegisterInfo();
-  const llvm::MachineFrameInfo &AppMFI = KernelMF.getFrameInfo();
-  const bool AppUsesDynamicStack = AppMFI.hasVarSizedObjects();
-  const unsigned AppPrivateSegmentFixedSize =
-      static_cast<unsigned>(AppMFI.getStackSize());
-
   const unsigned OrigPreloadLength =
       SIMFI.getUserSGPRInfo().getNumKernargPreloadSGPRs();
 
-  // Build the union of preloads the instrumentation setup needs.
-  //   * Every SVA the payloads requested maps to a preload via
-  //     \c preloadedValueForSVA (IMPLICIT_ARG_BUFFER returns nullopt and
-  //     is filled by the kernarg-buffer expansion instead).
-  //   * PSWO is consumed by \c emitCodeToSetupScratch's non-arch-FS
-  //     branch.
-  //   * KERNARG_SEGMENT_PTR is consumed by the kernarg-preload fallback
-  //     ( \c S_LOAD_DWORD_IMM at kernel entry ) whenever the app kernel
-  //     had a preload block on a subtarget that supports one.
-  llvm::SmallSet<llvm::AMDGPUFunctionArgInfo::PreloadedValue, 16>
-      RequiredPreloads;
+  // Flat scratch is absolute (i.e. not architected but still used) on this
+  // target; the SVA reserves flat scratch store lanes exactly in this case.
+  const bool HasAbsoluteFlatScratch =
+      ST.hasFlatScratchEnabled() && !ST.hasArchitectedFlatScratch();
+
+  // Build the union of preloads the prologue needs.
+  //   * KERNARG_SEGMENT_PTR: base of the extended kernarg buffer.
+  //   * WORKGROUP_ID_* and WORKITEM_ID_*: the wavefront's flattened index,
+  //     used to locate its instrumentation stack.
+  //   * FLAT_SCRATCH_INIT + PSWO on absolute flat scratch targets: the
+  //     wave's flat scratch base the payloads install into FLAT_SCR.
+  //   * Every requested SVA that maps to a hardware preload.
+  using AMDPV = llvm::AMDGPUFunctionArgInfo;
+  llvm::SmallSet<AMDPV::PreloadedValue, 16> RequiredPreloads;
+  for (AMDPV::PreloadedValue PV :
+       {AMDPV::KERNARG_SEGMENT_PTR, AMDPV::WORKGROUP_ID_X,
+        AMDPV::WORKGROUP_ID_Y, AMDPV::WORKGROUP_ID_Z, AMDPV::WORKITEM_ID_X,
+        AMDPV::WORKITEM_ID_Y, AMDPV::WORKITEM_ID_Z})
+    RequiredPreloads.insert(PV);
+  if (HasAbsoluteFlatScratch) {
+    RequiredPreloads.insert(AMDPV::FLAT_SCRATCH_INIT);
+    RequiredPreloads.insert(AMDPV::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET);
+  }
   for (ScalarValueArgument SA : KernelInfo.RequestedKernelArguments) {
     if (auto PV = preloadedValueForSVA(SA))
       RequiredPreloads.insert(*PV);
   }
-  if (KernelInfo.RequiresScratchAndStackSetup &&
-      !ST.hasArchitectedFlatScratch() && !ST.enableFlatScratch())
-    RequiredPreloads.insert(
-        llvm::AMDGPUFunctionArgInfo::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET);
-  if (OrigPreloadLength > 0 && ST.hasKernargPreload())
-    RequiredPreloads.insert(
-        llvm::AMDGPUFunctionArgInfo::KERNARG_SEGMENT_PTR);
 
   // Single aggregated force-enable: clears the ArgInfo + counters and
   // re-materializes (RequiredPreloads ∪ PreloadedArgSnapshot) at
-  // canonical physreg positions in \c AllPreloadedValues order. All
-  // \c amdgpu-no-* fn-attrs gating preload enable-bits are stripped in
-  // there too.
-  llvm::Function &KernelF = KernelMF.getFunction();
+  // canonical physreg positions in \c AllPreloadedValues order. The
+  // hardware kernarg preload is always disabled: it would preload the first
+  // dwords of the extended kernarg buffer rather than the app's arguments.
   ForceEnableResult FR = forceEnableRequestedUserSGPRPreloads(
-      SIMFI, ST, SITRI, KernelF, RequiredPreloads, PreloadedArgSnapshot,
-      OrigPreloadLength);
-  llvm::DenseMap<llvm::AMDGPUFunctionArgInfo::PreloadedValue, llvm::MCRegister>
-      NewPosMap(FR.NewPositions.begin(), FR.NewPositions.end());
+      SIMFI, ST, TRI, KernelF, RequiredPreloads, PreloadedArgSnapshot,
+      OrigPreloadLength, /*AlwaysDisableKernargPreload=*/true);
+  llvm::DenseMap<AMDPV::PreloadedValue, llvm::MCRegister> NewPosMap(
+      FR.NewPositions.begin(), FR.NewPositions.end());
+  auto NewReg = [&](AMDPV::PreloadedValue PV) -> llvm::Expected<llvm::MCRegister> {
+    auto It = NewPosMap.find(PV);
+    if (It == NewPosMap.end() || !It->second)
+      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+          "TargetModulePatcherPass: kernel '{0}' requires preloaded value "
+          "{1} but the preload aggregator did not install it",
+          KernelMF.getName(), static_cast<unsigned>(PV)));
+    return It->second;
+  };
 
-  if (KernelInfo.RequiresScratchAndStackSetup) {
-    LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                                  "RequiresScratchAndStackSetup; emitting\n");
-    if (auto Err = emitCodeToSetupScratch(EntryInstr, SVSStorageReg, Specs))
-      return Err;
-  }
+  llvm::Expected<PrologueTempSGPRs> TempsOrErr = pickPrologueTempSGPRs(
+      KernelMF, FR.NewPositions, PreloadedArgSnapshot, FR);
+  LUTHIER_RETURN_ON_ERROR(TempsOrErr.takeError());
+  const PrologueTempSGPRs &Tmp = *TempsOrErr;
+  const auto &T = Tmp.T;
 
-  // Grow the kernel's static private segment by the instrumentation's reserve.
-  // The instrumentation stack occupies [0, InstrPrivateSegmentSize) of every
-  // work-item's private segment and the application's own frame is displaced
-  // above it by \c RebaseAppScratchAccessesPass , so the kernel descriptor's
-  // private_segment_fixed_size --- which the AsmPrinter takes from here --- has
-  // to cover both. A kernel with a dynamic stack needs the dispatch packet
-  // bumped as well; that is
-  // \c InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented 's job.
-  const unsigned InstrPrivateSegmentSize =
-      KernelInfo.getInstrPrivateSegmentSize();
+  llvm::Expected<llvm::MCRegister> ExtKernargOrErr =
+      NewReg(AMDPV::KERNARG_SEGMENT_PTR);
+  LUTHIER_RETURN_ON_ERROR(ExtKernargOrErr.takeError());
+  const llvm::MCRegister ExtKernarg = *ExtKernargOrErr;
+  LLVM_DEBUG(luthier::dbgs()
+             << "[TargetModulePatcherPass]     extended kernarg ptr="
+             << llvm::printReg(ExtKernarg, &TRI)
+             << " V# temp=" << llvm::printReg(Tmp.VSharp, &TRI) << "\n");
+
+  // 1. Load everything the prologue needs out of the extended kernarg
+  //    buffer, then wait on all of it at once.
+  SLoad(llvm::AMDGPU::S_LOAD_DWORDX2_IMM, Tmp.AppKernarg, ExtKernarg,
+        ExtendedKernargABI::AppKernargPtrOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORDX4_IMM, Tmp.VSharp, ExtKernarg,
+        ExtendedKernargABI::InstrStackVSharpOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORD_IMM, Tmp.PerWaveStackSize, ExtKernarg,
+        ExtendedKernargABI::PerWaveInstrStackSizeOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORDX2_IMM, Tmp.OrigDispatchPtr, ExtKernarg,
+        ExtendedKernargABI::OrigDispatchPtrOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORDX2_IMM, Tmp.BlockCount, ExtKernarg,
+        ExtendedKernargABI::ImplicitArgsOffset +
+            ExtendedKernargABI::HiddenBlockCountXOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORDX2_IMM, Tmp.GroupSize, ExtKernarg,
+        ExtendedKernargABI::ImplicitArgsOffset +
+            ExtendedKernargABI::HiddenGroupSizeXOffset);
+  (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                      TII.get(llvm::AMDGPU::S_WAITCNT))
+      .addImm(0);
+
+  // 2. The wavefront's instrumentation stack V#.
   {
-    auto &FrameInfo = KernelMF.getFrameInfo();
-    FrameInfo.setStackSize(static_cast<uint64_t>(FrameInfo.getStackSize()) +
-                           InstrPrivateSegmentSize);
-    LLVM_DEBUG(luthier::dbgs()
-               << "[TargetModulePatcherPass]     app private segment "
-               << AppPrivateSegmentFixedSize << " (dynamic="
-               << AppUsesDynamicStack << ") + instrumentation reserve "
-               << InstrPrivateSegmentSize << " = " << FrameInfo.getStackSize()
-               << "\n");
+    // Lane 0 of a wavefront is always active at kernel entry and holds the
+    // wave's first work-item, so its flattened work-item ID divided by the
+    // wavefront size is the wave's index within its work-group.
+    auto ReadTid = [&](AMDPV::PreloadedValue PV,
+                       llvm::MCRegister Dst) -> llvm::Error {
+      llvm::Expected<llvm::MCRegister> Src = NewReg(PV);
+      LUTHIER_RETURN_ON_ERROR(Src.takeError());
+      const auto *ArgDesc = std::get<0>(SIMFI.getPreloadedValue(PV));
+      if (!ArgDesc || !ArgDesc->isRegister())
+        return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+            "TargetModulePatcherPass: kernel '{0}' work-item ID {1} is not "
+            "preloaded in a register",
+            KernelMF.getName(), static_cast<unsigned>(PV)));
+      (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                          TII.get(llvm::AMDGPU::V_READFIRSTLANE_B32), Dst)
+          .addReg(*Src);
+      // On packed-TID targets the ID occupies a 10-bit sub-range of V0;
+      // S_BFE_U32's immediate is (Width << 16) | Offset.
+      if (unsigned Mask = ArgDesc->getMask(); Mask != ~0u)
+        SOP2(llvm::AMDGPU::S_BFE_U32, Dst, Dst,
+             (llvm::popcount(Mask) << 16) | llvm::countr_zero(Mask));
+      return llvm::Error::success();
+    };
+    const llvm::MCRegister GSXY = Sub(Tmp.GroupSize, 0);
+    const llvm::MCRegister GSZ = Sub(Tmp.GroupSize, 1);
+    const llvm::MCRegister BCX = Sub(Tmp.BlockCount, 0);
+    const llvm::MCRegister BCY = Sub(Tmp.BlockCount, 1);
+    const unsigned WaveSizeLog2 = ST.getWavefrontSizeLog2();
+
+    // T0 = blockDim.x, T1 = blockDim.y, GSZ = blockDim.z
+    SOP2(llvm::AMDGPU::S_AND_B32, T[0], GSXY, 0xffff);
+    SOP2(llvm::AMDGPU::S_LSHR_B32, T[1], GSXY, 16);
+    SOP2(llvm::AMDGPU::S_AND_B32, GSZ, GSZ, 0xffff);
+    // T3, T4, T5 = lane 0's work-item ID x, y, z
+    LUTHIER_RETURN_ON_ERROR(ReadTid(AMDPV::WORKITEM_ID_X, T[3]));
+    LUTHIER_RETURN_ON_ERROR(ReadTid(AMDPV::WORKITEM_ID_Y, T[4]));
+    LUTHIER_RETURN_ON_ERROR(ReadTid(AMDPV::WORKITEM_ID_Z, T[5]));
+    // T3 = waveInBlock = (x + y * dimX + z * dimX * dimY) >> log2(waveSize)
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[4], T[4], T[0]);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[3], T[3], T[4]);
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[2], T[0], T[1]);
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[5], T[5], T[2]);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[3], T[3], T[5]);
+    SOP2(llvm::AMDGPU::S_LSHR_B32, T[3], T[3], WaveSizeLog2);
+    // T2 = wavesPerBlock = ceil(dimX * dimY * dimZ / waveSize)
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[2], T[2], GSZ);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[2], T[2],
+         (1u << WaveSizeLog2) - 1);
+    SOP2(llvm::AMDGPU::S_LSHR_B32, T[2], T[2], WaveSizeLog2);
+    // T4 = flatBlockID = wg.x + wg.y * countX + wg.z * countX * countY
+    llvm::Expected<llvm::MCRegister> WGX = NewReg(AMDPV::WORKGROUP_ID_X);
+    LUTHIER_RETURN_ON_ERROR(WGX.takeError());
+    llvm::Expected<llvm::MCRegister> WGY = NewReg(AMDPV::WORKGROUP_ID_Y);
+    LUTHIER_RETURN_ON_ERROR(WGY.takeError());
+    llvm::Expected<llvm::MCRegister> WGZ = NewReg(AMDPV::WORKGROUP_ID_Z);
+    LUTHIER_RETURN_ON_ERROR(WGZ.takeError());
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[4], *WGY, BCX);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[4], T[4], *WGX);
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[5], BCX, BCY);
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[5], T[5], *WGZ);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[4], T[4], T[5]);
+    // T4 = waveIndex = flatBlockID * wavesPerBlock + waveInBlock
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[4], T[4], T[2]);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[4], T[4], T[3]);
+    // T5:T4 = waveIndex * perWaveStackSize (64-bit)
+    SOP2(llvm::AMDGPU::S_MUL_HI_U32, T[5], T[4], Tmp.PerWaveStackSize);
+    SOP2(llvm::AMDGPU::S_MUL_I32, T[4], T[4], Tmp.PerWaveStackSize);
+    // V#.base += offset. The base is 48 bits wide (dword 0 and the low 16
+    // bits of dword 1); the launcher's buffer never crosses 2^48, so the
+    // carry never reaches the stride field.
+    SOP2(llvm::AMDGPU::S_ADD_U32, Sub(Tmp.VSharp, 0), Sub(Tmp.VSharp, 0),
+         T[4]);
+    SOP2(llvm::AMDGPU::S_ADDC_U32, Sub(Tmp.VSharp, 1), Sub(Tmp.VSharp, 1),
+         T[5]);
+    for (unsigned I = 0; I < 4; ++I)
+      WriteLane(Sub(Tmp.VSharp, I),
+                StateValueArraySpecs::getBufferRsrcStoreLane() + I);
   }
 
-  // Kernarg buffer expansion (only when IMPLICIT_ARG_BUFFER is
-  // requested by some payload). Runs BEFORE the SVA-arg loop below so
-  // the loop sees KERNARG_SEGMENT_PTR holding orig_kernarg_ptr, not
-  // wrapper_addr.
-  if (KernelInfo.RequestedKernelArguments.contains(IMPLICIT_ARG_BUFFER)) {
-    LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                                  "needsKernargBufferExpansion; emitting\n");
-    /// Adjust the instrumented kernel's fn attrs so AMDGPUAsmPrinter
-    /// emits the right metadata for the extended kernarg buffer:
-    /// * Clear each \c amdgpu-no-<impl_arg> attr in the aggregated
-    ///   set so hidden implicit-arg records get emitted after the
-    ///   explicit app_kernarg_ptr arg. When the callgraph wasn't
-    ///   fully recovered the aggregator seeded the full set, so
-    ///   every impl-arg is forced on.
-    /// * When the app kernel has an explicit kernarg arg 0, strip
-    ///   \c byref  \c align-N off it so AMDGPUAsmPrinter emits it
-    ///   as an address-typed record (size 8) instead of the
-    ///   \c by_value inline buffer CodeDiscoveryPass initially set.
-
-    /// Clear implicit arg disable-ing attributes if instrumentation requested
-    /// hidden kernel args
-    if (!KernelInfo.ImplicitArgsExplicitlyRequested.empty()) {
-      KernelF.removeFnAttr("amdgpu-no-implicitarg-ptr");
-      KernelF.removeFnAttr("amdgpu-implicitarg-num-bytes");
-    }
-    for (amdgpu::hsamd::ValueKind Attr :
-         KernelInfo.ImplicitArgsExplicitlyRequested) {
-      LLVM_DEBUG(luthier::dbgs()
-                 << "[TargetModulePatcherPass]       clearing fn-attr for "
-                    "ValueKind="
-                 << static_cast<unsigned>(Attr) << " on kernel '"
-                 << KernelF.getName() << "'\n");
-      switch (Attr) {
-      case amdgpu::hsamd::ValueKind::HiddenHostcallBuffer:
-        KernelF.removeFnAttr("amdgpu-no-hostcall-ptr");
-        break;
-      case amdgpu::hsamd::ValueKind::HiddenHeapV1:
-        KernelF.removeFnAttr("amdgpu-no-heap-ptr");
-        break;
-      case amdgpu::hsamd::ValueKind::HiddenMultiGridSyncArg:
-        KernelF.removeFnAttr("amdgpu-no-multigrid-sync-arg");
-        break;
-      case amdgpu::hsamd::ValueKind::HiddenDefaultQueue:
-        KernelF.removeFnAttr("amdgpu-no-default-queue");
-        break;
-      case amdgpu::hsamd::ValueKind::HiddenCompletionAction:
-        KernelF.removeFnAttr("amdgpu-no-completion-action");
-        break;
-      case amdgpu::hsamd::ValueKind::HiddenQueuePtr:
-        // \c hidden_queue_ptr is a hidden kernarg the launcher writes
-        // into the extended kernarg buffer — payloads consume it via
-        // kernarg-load at its metadata-declared offset, not via a
-        // preloaded SGPR. Force-enabling the QueuePtr HW preload here
-        // would shift every subsequent user SGPR (e.g. Kernarg from
-        // s[4:5] to s[6:7]) at dispatch time, invalidating every use
-        // of those SGPRs the app kernel's already-codegened MIR
-        // references. Only the fn-attr clear is needed so the streamer
-        // emits the metadata record.
-        KernelF.removeFnAttr("amdgpu-no-queue-ptr");
-        break;
-      default:
-        break;
-      }
-    }
-    const bool HasAppKernarg = KernelF.arg_size() >= 1;
-    if (HasAppKernarg) {
-      llvm::Argument &Arg0 = *KernelF.arg_begin();
-      Arg0.removeAttr(llvm::Attribute::ByRef);
-      Arg0.removeAttr(llvm::Attribute::Alignment);
-    }
-    if (auto Err = emitKernargBufferExpansion(EntryInstr, SVSStorageReg, Specs,
-                                              HasAppKernarg))
-      return Err;
+  // 3. The wavefront's flat scratch base on absolute flat scratch targets.
+  if (HasAbsoluteFlatScratch) {
+    std::optional<uint8_t> FSLane = Specs.getScratchStoreLane();
+    if (!FSLane)
+      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+          "TargetModulePatcherPass: kernel '{0}' targets absolute flat "
+          "scratch but the SVA has no flat scratch store lanes",
+          KernelMF.getName()));
+    llvm::Expected<llvm::MCRegister> FSInit =
+        NewReg(AMDPV::FLAT_SCRATCH_INIT);
+    LUTHIER_RETURN_ON_ERROR(FSInit.takeError());
+    llvm::Expected<llvm::MCRegister> PSWO =
+        NewReg(AMDPV::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET);
+    LUTHIER_RETURN_ON_ERROR(PSWO.takeError());
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[0], Sub(*FSInit, 0), *PSWO);
+    SOP2(llvm::AMDGPU::S_ADDC_U32, T[1], Sub(*FSInit, 1), 0);
+    WriteLane(T[0], *FSLane);
+    WriteLane(T[1], *FSLane + 1);
   }
 
+  // 4. The requested scalar value arguments.
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]     "
                 "RequestedKernelArguments count="
@@ -2916,331 +2771,106 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   for (ScalarValueArgument SA : KernelInfo.RequestedKernelArguments) {
     LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]       SVA arg="
                                << static_cast<unsigned>(SA) << "\n");
-    // FLAT_SCRATCH and WAVEFRONT_PRIVATE_SEGMENT_BUFFER carry a per-wave
-    // value (\c FSInit + \c PSWO ) that \c emitCodeToSetupScratch already
-    // stashed in the SVA's \c FLAT_SCRATCH / \c WAVEFRONT_PRIVATE_SEGMENT_BUFFER
-    // lanes above. Storing the raw preloaded FSInit / PSB pair over the top
-    // here would clobber the per-wave value, and downstream handoff/pickoff
-    // sites would then trampoline a bare wave-relative-0 into FLAT_SCR.
-    if (SA == FLAT_SCRATCH || SA == WAVEFRONT_PRIVATE_SEGMENT_BUFFER) {
-      LLVM_DEBUG(luthier::dbgs()
-                 << "[TargetModulePatcherPass]         handled by "
-                    "emitCodeToSetupScratch\n");
-      continue;
-    }
     auto LaneIt = Specs.findArgumentLane(SA);
     if (LaneIt == Specs.argument_lane_end())
       return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
           "TargetModulePatcherPass: kernel '{0}' requests SVA arg {1} "
           "but the SVA specs do not assign it a lane",
           KernelMF.getName(), static_cast<unsigned>(SA)));
-    // The instrumentation's own private segment reserve is not a hardware
-    // value at all --- it is decided by this pass --- so it is materialized
-    // as an immediate rather than spilled out of a preloaded SGPR. SGPR0 is
-    // borrowed through the SP spill lane, exactly as the WORKITEM_ID_* path
-    // below does.
-    if (SA == WORK_ITEM_INSTRUMENTATION_PRIVATE_SEGMENT_SIZE) {
-      LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-          StateValueArraySpecs::getArgumentLaneSize(SA) == 1,
-          "The instrumentation private segment size SVA arg must occupy "
-          "exactly one lane."));
-      const uint8_t SPSpillLane = Specs.getStackPointerRegSpillLane();
-      const llvm::MCRegister TempSGPR = llvm::AMDGPU::SGPR0;
-      const auto &TII = *KernelMF.getSubtarget().getInstrInfo();
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageReg)
-          .addReg(TempSGPR)
-          .addImm(SPSpillLane)
-          .addReg(SVSStorageReg);
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::S_MOV_B32), TempSGPR)
-          .addImm(InstrPrivateSegmentSize);
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageReg)
-          .addReg(TempSGPR)
-          .addImm(LaneIt->second)
-          .addReg(SVSStorageReg);
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_READLANE_B32), TempSGPR)
-          .addReg(SVSStorageReg)
-          .addImm(SPSpillLane);
-      continue;
-    }
-
-    std::optional<llvm::AMDGPUFunctionArgInfo::PreloadedValue> PV =
-        preloadedValueForSVA(SA);
-    if (!PV) {
-      LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]         "
-                                    "no preloaded value (filled elsewhere)\n");
-      continue; // USER_ARG_PTR / IMPLICIT_ARG_BUFFER: filled in elsewhere.
-    }
-    // Source physreg comes from the aggregator's returned map. If the
-    // SVA's PV isn't in the map, the caller under-populated
-    // \c RequiredPreloads — that's a bug, not a runtime condition.
-    auto NewIt = NewPosMap.find(*PV);
-    if (NewIt == NewPosMap.end())
-      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-          "TargetModulePatcherPass: kernel '{0}' requests SVA arg {1} "
-          "but the preload aggregator did not install the corresponding "
-          "PreloadedValue (missing from RequiredPreloads)",
-          KernelMF.getName(), static_cast<unsigned>(SA)));
-    llvm::MCRegister SrcReg = NewIt->second;
-    const auto *ArgDesc = std::get<0>(SIMFI.getPreloadedValue(*PV));
-    if (!ArgDesc || !ArgDesc->isRegister())
-      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-          "TargetModulePatcherPass: kernel '{0}' requests SVA arg {1} "
-          "but the source preloaded reg is not enabled on the MF",
-          KernelMF.getName(), static_cast<unsigned>(SA)));
-    unsigned Mask = ArgDesc->getMask();
-    int NumSlots =
+    const unsigned Lane = LaneIt->second;
+    const int NumSlots =
         static_cast<int>(StateValueArraySpecs::getArgumentLaneSize(SA));
 
-    // WORKITEM_ID_{X,Y,Z} come as PRELOADED VGPRs (V0/V1/V2 on
-    // non-packed subtargets; all V0 on packed-TID):
-    //   1. Save SGPR0 (the temp) through the SP spill lane.
-    //   2. \c V_READFIRSTLANE reads lane 0 of the workitem VGPR
-    //      into SGPR0.
-    //   3. On packed-TID (Mask != ~0u) the ID occupies a specific
-    //      10-bit sub-range of the VGPR (X: bits 0..9, Y: 10..19,
-    //      Z: 20..29). \c S_BFE_U32 extracts the sub-range with
-    //      immediate = (Width << 16) | Offset — Offset from
-    //      \c countr_zero(Mask), Width from \c popcount(Mask).
-    //      On non-packed (Mask == ~0u) no extraction needed.
-    //   4. \c V_WRITELANE deposits the extracted value into the
-    //      SVA lane assigned to this workitem-id.
-    //   5. Restore SGPR0 from the SP spill lane so downstream
-    //      code / the app prolog sees its pre-clobber value.
-    if (llvm::AMDGPU::VGPR_32RegClass.contains(SrcReg)) {
-      LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-          NumSlots == 1,
-          "WORKITEM_ID_* SVA arg must occupy exactly one lane."));
-      const uint8_t SPSpillLane = Specs.getStackPointerRegSpillLane();
-      const llvm::MCRegister TempSGPR = llvm::AMDGPU::SGPR0;
-      const auto &TII = *KernelMF.getSubtarget().getInstrInfo();
-      // 1. Save TempSGPR into the SP spill lane.
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageReg)
-          .addReg(TempSGPR)
-          .addImm(SPSpillLane)
-          .addReg(SVSStorageReg);
-      // 2. Read lane 0 of the workitem VGPR into TempSGPR.
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_READFIRSTLANE_B32), TempSGPR)
-          .addReg(SrcReg);
-      // 3. Packed-TID extraction. See comment block above.
-      if (Mask != ~0u) {
-        unsigned Offset = llvm::countr_zero(Mask);
-        unsigned Width = llvm::popcount(Mask);
-        (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                            TII.get(llvm::AMDGPU::S_BFE_U32), TempSGPR)
-            .addReg(TempSGPR)
-            .addImm((Width << 16) | Offset);
-      }
-      // 4. Write TempSGPR into the workitem's SVA lane.
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_WRITELANE_B32), SVSStorageReg)
-          .addReg(TempSGPR)
-          .addImm(LaneIt->second)
-          .addReg(SVSStorageReg);
-      // 5. Restore TempSGPR from the SP spill lane.
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::V_READLANE_B32), TempSGPR)
-          .addReg(SVSStorageReg)
-          .addImm(SPSpillLane);
+    llvm::MCRegister SrcReg;
+    if (SA == DISPATCH_PTR) {
+      SrcReg = Tmp.OrigDispatchPtr;
+    } else if (SA == IMPLICIT_ARG_BUFFER) {
+      SOP2(llvm::AMDGPU::S_ADD_U32, T[0], Sub(ExtKernarg, 0),
+           ExtendedKernargABI::ImplicitArgsOffset);
+      SOP2(llvm::AMDGPU::S_ADDC_U32, T[1], Sub(ExtKernarg, 1), 0);
+      WriteLane(T[0], Lane);
+      WriteLane(T[1], Lane + 1);
       continue;
+    } else {
+      std::optional<AMDPV::PreloadedValue> PV = preloadedValueForSVA(SA);
+      assert(PV && "every other SVA is a hardware preload");
+      llvm::Expected<llvm::MCRegister> R = NewReg(*PV);
+      LUTHIER_RETURN_ON_ERROR(R.takeError());
+      SrcReg = *R;
     }
-
-    if (auto Err =
-            emitCodeToStoreSGPRKernelArg(EntryInstr, SrcReg, SVSStorageReg,
-                                         /*SpillSlotStart=*/LaneIt->second,
-                                         NumSlots, /*KillAfterUse=*/false))
-      return Err;
+    LUTHIER_RETURN_ON_ERROR(emitCodeToStoreSGPRKernelArg(
+        EntryInstr, SrcReg, SVSStorageReg, /*SpillSlotStart=*/Lane, NumSlots,
+        /*KillAfterUse=*/false));
   }
 
-  // Restore each shifted preloaded arg from its new (post-aggregator)
+  // 5. Restore each shifted preloaded arg from its new (post-aggregator)
   // physical position back to the SGPR / VGPR the lifted kernel body
-  // reads it from. Classes not preloaded originally aren't in the
-  // snapshot and are skipped; classes whose position didn't change
-  // compare equal and are skipped. Drive off of the map the aggregator
-  // returned, not off of \c SIMFI.getPreloadedReg (both map back to the
-  // same physreg but the map is the aggregator's contract).
-  const auto &TII = *KernelMF.getSubtarget().getInstrInfo();
-  const auto &TRIR = *KernelMF.getSubtarget().getRegisterInfo();
+  // reads it from. The kernarg segment pointer and the dispatch pointer are
+  // not restored from their preloads: the app gets the original kernarg
+  // pointer and the original dispatch packet the launcher passed in the
+  // extended kernarg buffer instead.
   for (const auto &[Class, OldReg] : PreloadedArgSnapshot) {
-    auto NewIt = NewPosMap.find(Class);
-    if (NewIt == NewPosMap.end())
-      continue; // aggregator dropped it (should not happen — snapshot
-                // is unioned in — but leaves the old reg as-is).
-    llvm::MCRegister NewReg = NewIt->second;
-    if (!NewReg || NewReg == OldReg)
+    llvm::MCRegister Src;
+    if (Class == AMDPV::KERNARG_SEGMENT_PTR)
+      Src = Tmp.AppKernarg;
+    else if (Class == AMDPV::DISPATCH_PTR)
+      Src = Tmp.OrigDispatchPtr;
+    else if (auto NewIt = NewPosMap.find(Class); NewIt != NewPosMap.end())
+      Src = NewIt->second;
+    if (!Src || Src == OldReg)
       continue;
-    const llvm::TargetRegisterClass *RC = TRIR.getPhysRegBaseClass(OldReg);
-    unsigned NumChannels = TRIR.getRegSizeInBits(*RC) / 32;
+    const llvm::TargetRegisterClass *RC = TRI.getPhysRegBaseClass(OldReg);
+    unsigned NumChannels = TRI.getRegSizeInBits(*RC) / 32;
     const bool IsVGPR = llvm::SIRegisterInfo::isVGPRClass(RC);
     const unsigned MoveOpc =
         IsVGPR ? llvm::AMDGPU::V_MOV_B32_e32 : llvm::AMDGPU::S_MOV_B32;
     LLVM_DEBUG(luthier::dbgs()
                << "[TargetModulePatcherPass]     restore preload class "
-               << unsigned(Class) << ": " << llvm::printReg(NewReg, &TRIR)
-               << " -> " << llvm::printReg(OldReg, &TRIR) << " (" << NumChannels
+               << unsigned(Class) << ": " << llvm::printReg(Src, &TRI)
+               << " -> " << llvm::printReg(OldReg, &TRI) << " (" << NumChannels
                << " x " << (IsVGPR ? "v32" : "s32") << ")\n");
     for (unsigned I = 0; I < NumChannels; ++I) {
-      llvm::MCRegister OldSub, NewSub;
-      if (NumChannels == 1) {
-        OldSub = OldReg;
-        NewSub = NewReg;
-      } else {
-        unsigned SubIdx = llvm::SIRegisterInfo::getSubRegFromChannel(I);
-        OldSub = TRIR.getSubReg(OldReg, SubIdx);
-        NewSub = TRIR.getSubReg(NewReg, SubIdx);
-      }
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(MoveOpc), OldSub)
+      llvm::MCRegister OldSub = NumChannels == 1 ? OldReg : Sub(OldReg, I);
+      llvm::MCRegister NewSub = NumChannels == 1 ? Src : Sub(Src, I);
+      (void)llvm::BuildMI(EntryMBB, EntryInstr, DL, TII.get(MoveOpc), OldSub)
           .addReg(NewSub);
     }
   }
 
-  // Kernarg-preload handling. Split on \c FR.KernargPreloadDisabled:
-  //   * true  — the aggregator determined the (new fixed user SGPRs) +
-  //             (preload) total exceeded the HW 16-SGPR ceiling and
-  //             already zeroed \c NumKernargPreloadSGPRs. Emit the
-  //             manual \c S_LOAD_DWORD_IMM fallback that writes the
-  //             original preload dwords into the range the lifted app
-  //             kernel's MIR reads them from.
-  //   * false — HW preload stays enabled. If the aggregator's re-
-  //             materialization landed the preload block at a different
-  //             SGPR range than the original, emit the S_MOV shuffle
-  //             back to the range the lifted app expects.
-  // Emitted at the very end of the position-correcting section so any
-  // KERNARG_SEGMENT_PTR shuffle emitted above has already put the base
-  // pointer at its final position.
+  // 6. Kernarg-preload replacement. The aggregator always disables the
+  // hardware kernarg preload (it would read the first dwords of the extended
+  // kernarg buffer), so load the original preload dwords off the original app
+  // kernarg pointer into the range the lifted app kernel's MIR reads them
+  // from. The temp holding the app kernarg pointer sits above that range (see
+  // \c pickPrologueTempSGPRs ), so the loads can't clobber their own base.
   if (OrigPreloadLength > 0) {
-    if (FR.KernargPreloadDisabled) {
-      LLVM_DEBUG(
-          luthier::dbgs()
-          << "[TargetModulePatcherPass]     "
-             "preload disabled: (new fixed user SGPRs) + preload > HW ceiling; "
-             "emitting manual S_LOAD_DWORD for "
-          << OrigPreloadLength << " preload dword(s)\n");
-      /// Base the fallback loads on the ORIGINAL (pre-aggregator) kernarg
-      /// segment pointer, not the post-aggregator one. The restore-move
-      /// loop above has already copied the pointer back to its original
-      /// physreg, and that physreg is guaranteed to sit outside
-      /// \c [OrigPreloadStartSGPR, +OrigPreloadLength): in the app kernel's
-      /// original layout the kernarg pointer is a user SGPR and the preload
-      /// block sits at the tail of the user SGPRs, so the pointer is
-      /// strictly below the block.
-      ///
-      /// Using the post-aggregator position instead can land the base
-      /// *inside* the destination range — e.g. a forced
-      /// PRIVATE_SEGMENT_BUFFER at SGPR0_SGPR3 shifts the kernarg pointer
-      /// to SGPR4_SGPR5 while the block still starts at SGPR2 — in which
-      /// case iterations I=2,3 overwrite the base that iterations I>=4
-      /// read. There is only one \c S_WAITCNT, after the loop, so nothing
-      /// orders those writebacks against the later issues and the base
-      /// tears mid-sequence.
-      llvm::MCRegister KernargSegPtr;
-      for (const auto &[Class, OldReg] : PreloadedArgSnapshot) {
-        if (Class == llvm::AMDGPUFunctionArgInfo::KERNARG_SEGMENT_PTR) {
-          KernargSegPtr = OldReg;
-          break;
-        }
-      }
-      if (!KernargSegPtr)
-        KernargSegPtr = SIMFI.getPreloadedReg(
-            llvm::AMDGPUFunctionArgInfo::KERNARG_SEGMENT_PTR);
-      if (!KernargSegPtr)
-        return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-            "TargetModulePatcherPass: kernel '{0}' needs manual kernarg "
-            "S_LOAD_DWORD fallback but KERNARG_SEGMENT_PTR was not "
-            "installed by the aggregator",
-            KernelMF.getName()));
-      /// Enforce the non-overlap invariant instead of silently emitting a
-      /// load sequence that clobbers its own base pointer.
-      const unsigned FirstDstID = FR.OrigPreloadStartSGPR.id();
-      const unsigned LastDstID = FirstDstID + OrigPreloadLength - 1;
-      for (unsigned SubIdx : {llvm::AMDGPU::sub0, llvm::AMDGPU::sub1}) {
-        llvm::MCRegister BaseSub = TRIR.getSubReg(KernargSegPtr, SubIdx);
-        if (!BaseSub)
-          continue;
-        if (BaseSub.id() >= FirstDstID && BaseSub.id() <= LastDstID)
-          return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-              "TargetModulePatcherPass: kernel '{0}' manual kernarg "
-              "S_LOAD_DWORD fallback base {1} overlaps its own preload "
-              "destination range {2}..{3}",
-              KernelMF.getName(), TRIR.getName(BaseSub),
-              TRIR.getName(FR.OrigPreloadStartSGPR),
-              TRIR.getName(llvm::MCRegister::from(LastDstID))));
-      }
-      // Read the original preload dword offset from the KD attr
-      // (populated by CodeDiscoveryPass). A missing attr means the
-      // original KD had offset 0.
-      unsigned PreloadOffsetDwords = 0;
-      if (KernelF.hasFnAttribute("amdgpu.kd.kernarg_preload_offset")) {
-        KernelF.getFnAttribute("amdgpu.kd.kernarg_preload_offset")
-            .getValueAsString()
-            .getAsInteger(10, PreloadOffsetDwords);
-      }
-      for (unsigned I = 0; I < OrigPreloadLength; ++I) {
-        llvm::MCRegister Dst =
-            llvm::MCRegister::from(FR.OrigPreloadStartSGPR.id() + I);
-        unsigned ByteOff = (PreloadOffsetDwords + I) * 4;
-        unsigned EncOff = llvm::AMDGPU::convertSMRDOffsetUnits(ST, ByteOff);
-        (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                            TII.get(llvm::AMDGPU::S_LOAD_DWORD_IMM), Dst)
-            .addReg(KernargSegPtr)
-            .addImm(EncOff)
-            .addImm(/*cpol=*/0);
-      }
-      (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                          TII.get(llvm::AMDGPU::S_WAITCNT))
-          .addImm(0);
-    } else {
-      // HW preload stays on; compute the new destination range from
-      // the post-aggregator user-SGPR count (block sits at the tail of
-      // \c NumUsedUserSGPRs). Skip when it hasn't moved.
-      const unsigned NewNumUsedUserSGPRs =
-          getNumUsedUserSGPRs(SIMFI.getUserSGPRInfo());
-      if (NewNumUsedUserSGPRs < OrigPreloadLength)
-        return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-            "TargetModulePatcherPass: kernel '{0}' post-aggregator "
-            "NumUsedUserSGPRs ({1}) is smaller than the preload length ({2})",
-            KernelMF.getName(), NewNumUsedUserSGPRs, OrigPreloadLength));
-      const llvm::MCRegister NewPreloadStartSGPR = llvm::MCRegister::from(
-          llvm::AMDGPU::SGPR0 + NewNumUsedUserSGPRs - OrigPreloadLength);
-
-      /// Publish the preload block's new base into \c ArgInfo so
-      /// \c AMDGPUPreloadKernArgProlog — which runs on the target module right
-      /// after this pass — can emit the backward-compatibility prologue and
-      /// its 256-byte padding. That pass reads \c FirstKernArgPreloadReg
-      /// (see \c AMDGPUPreloadKernArgProlog::addBackCompatLoads), and the only
-      /// upstream writers are \c SIMachineFunctionInfo::addPreloadedKernArg
-      /// (normal argument lowering) and MIR deserialization — neither of which
-      /// runs on a lifted kernel, so without this the field stays
-      /// \c NoRegister and the prologue would load into SGPR0.
-      SIMFI.getArgInfo().FirstKernArgPreloadReg = NewPreloadStartSGPR;
-
-      if (NewPreloadStartSGPR != FR.OrigPreloadStartSGPR) {
-        LLVM_DEBUG(luthier::dbgs()
-                   << "[TargetModulePatcherPass]     "
-                      "preload shuffle: "
-                   << OrigPreloadLength << " dword(s) "
-                   << llvm::printReg(NewPreloadStartSGPR, &TRIR) << " -> "
-                   << llvm::printReg(FR.OrigPreloadStartSGPR, &TRIR) << "\n");
-        for (unsigned I = 0; I < OrigPreloadLength; ++I) {
-          llvm::MCRegister Dst =
-              llvm::MCRegister::from(FR.OrigPreloadStartSGPR.id() + I);
-          llvm::MCRegister Src =
-              llvm::MCRegister::from(NewPreloadStartSGPR.id() + I);
-          (void)llvm::BuildMI(EntryMBB, EntryInstr, llvm::DebugLoc(),
-                              TII.get(llvm::AMDGPU::S_MOV_B32), Dst)
-              .addReg(Src);
-        }
-      }
+    assert(FR.KernargPreloadDisabled &&
+           "the aggregator must disable the HW kernarg preload");
+    LLVM_DEBUG(luthier::dbgs()
+               << "[TargetModulePatcherPass]     emitting manual S_LOAD_DWORD "
+                  "for "
+               << OrigPreloadLength << " preload dword(s)\n");
+    // Read the original preload dword offset from the KD attr
+    // (populated by CodeDiscoveryPass). A missing attr means the
+    // original KD had offset 0.
+    unsigned PreloadOffsetDwords = 0;
+    if (KernelF.hasFnAttribute("amdgpu.kd.kernarg_preload_offset")) {
+      KernelF.getFnAttribute("amdgpu.kd.kernarg_preload_offset")
+          .getValueAsString()
+          .getAsInteger(10, PreloadOffsetDwords);
     }
+    for (unsigned I = 0; I < OrigPreloadLength; ++I) {
+      llvm::MCRegister Dst =
+          llvm::MCRegister::from(FR.OrigPreloadStartSGPR.id() + I);
+      SLoad(llvm::AMDGPU::S_LOAD_DWORD_IMM, Dst, Tmp.AppKernarg,
+            (PreloadOffsetDwords + I) * 4);
+    }
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                        TII.get(llvm::AMDGPU::S_WAITCNT))
+        .addImm(0);
   }
 
-  // Move the SVA from the setup VGPR (V3 in the fallback path) into
+  // 7. Move the SVA from the setup VGPR (V3 in the fallback path) into
   // the final storage picked by \c SVStorageAndLoadLocations. When
   // \c SetupIsFinalStorage is true, the setup writes already landed
   // in the picked VGPR — no move needed. Otherwise delegate to the
@@ -3249,7 +2879,7 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   if (!SetupIsFinalStorage) {
     LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
                                   "move SVA "
-                               << llvm::printReg(SVSStorageReg, &TRIR)
+                               << llvm::printReg(SVSStorageReg, &TRI)
                                << " -> final SVS storage\n");
     EntrySVS.emitCodeToStoreSVA(EntryInstr, SVSStorageReg);
   }
@@ -3760,8 +3390,8 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
           llvm::MachineFunctionProperties::Property::TracksLiveness);
   }
 
-  // Emit the SVA preload setup (scratch + kernarg spills into
-  // SVA lanes) at the initial-entry kernel's first instruction, when
+  // Emit the kernel prologue (extended kernarg ABI, instrumentation stack V#,
+  // and kernarg spills into SVA lanes) at the initial-entry kernel's first instruction, when
   // there is one. \c InitialEntryKernelMF is null if the target module's
   // initial entry point is a device function rather than a kernel — no
   // kernel prologue is emitted in that case. Other target functions (the
@@ -3770,9 +3400,9 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] === Phase A.2: "
                                 "emitInitialEntryKernelSetup ===\n");
   if (InitialEntryKernelMF) {
-    SVAScratchSetupInfo InitialEntryKernelInfo =
+    SVAKernelSetupInfo InitialEntryKernelInfo =
         computeInitialEntryKernelSVAInfo(*InitialEntryKernelMF, IModule, IFAM,
-                                         IPIP, SVLocations, IPLiveness);
+                                         IPIP, IPLiveness);
     if (auto Err = emitInitialEntryKernelSetup(*InitialEntryKernelMF,
                                                InitialEntryKernelInfo,
                                                SVLocations, SVASpecs)) {
@@ -3794,6 +3424,16 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   // and to the asm printer's per-Function MF lookup.
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] === Phase B.1: "
                                 "moveIModuleIntoTarget ===\n");
+  // Record every function the instrumentation module defines (payloads,
+  // hooks and helpers) before any of them are moved. Moving splices the IR
+  // Functions into the target module rather than cloning them, so these
+  // pointers stay valid and are used after Phase B.3 to strip the
+  // instrumentation frames (see \c stripInstrumentationFrameObjects ).
+  llvm::SmallVector<llvm::Function *, 16> InstrumentationFunctions;
+  for (llvm::Function &F : IModule)
+    if (!F.isDeclaration())
+      InstrumentationFunctions.push_back(&F);
+
   llvm::ValueToValueMapTy VMap;
   if (auto Err =
           moveIModuleIntoTarget(IModule, TargetModule, IFAM, TargetFAM, VMap)) {
@@ -3964,6 +3604,20 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]   Phase B.3 outlined "
              << PayloadCount << " payload(s)\n");
+
+  // Every instrumentation MF now lives in the target module. Strip their
+  // frames so they don't count towards the original kernel's private segment
+  // size: the instrumentation stack lives in its own global-memory buffer (see
+  // \c emitInitialEntryKernelSetup ), not in the wave's private segment.
+  LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] === Strip "
+                                "instrumentation frame objects ===\n");
+  for (llvm::Function *F : InstrumentationFunctions) {
+    if (F->getParent() != &TargetModule || F->isDeclaration())
+      continue;
+    if (auto *MFRes =
+            TargetFAM.getCachedResult<llvm::MachineFunctionAnalysis>(*F))
+      stripInstrumentationFrameObjects(MFRes->getMF());
+  }
 
   /// Relax short branches in the target module that don't make their targets
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] === "

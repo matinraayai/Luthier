@@ -813,10 +813,13 @@ initKernelEntryPointFunction(const llvm::amdhsa::kernel_descriptor_t &KD,
   /// Kernel's return type is always void.
   llvm::Type *const ReturnType = llvm::Type::getVoidTy(LLVMContext);
 
-  llvm::SmallVector<llvm::Type *, 1> ParamTypes;
-  if (KDOnHost->kernarg_size != 0)
-    ParamTypes.push_back(
-        llvm::PointerType::get(LLVMContext, llvm::AMDGPUAS::CONSTANT_ADDRESS));
+  /// The kernel always takes a single kernarg buffer param, even when the
+  /// original kernel has no kernel arguments: \c TargetModulePatcherPass
+  /// retypes it into the explicit prefix of the extended kernel argument
+  /// buffer the instrumented kernel is launched with, and a parameter cannot
+  /// be added to the function after its \c MachineFunction is created.
+  llvm::SmallVector<llvm::Type *, 1> ParamTypes{
+      llvm::PointerType::get(LLVMContext, llvm::AMDGPUAS::CONSTANT_ADDRESS)};
   llvm::FunctionType *FunctionType =
       llvm::FunctionType::get(ReturnType, ParamTypes, false);
 
@@ -837,7 +840,7 @@ initKernelEntryPointFunction(const llvm::amdhsa::kernel_descriptor_t &KD,
   /// AsmPrinter. Use 8-byte alignment to match the HSA kernarg buffer
   /// alignment requirement (\c hsa_kernel_dispatch_packet_t's
   /// \c kernarg_address is 8-byte-aligned by the runtime).
-  if (KDOnHost->kernarg_size != 0) {
+  {
     llvm::ArrayType *KernArgBufTy = llvm::ArrayType::get(
         llvm::Type::getInt8Ty(LLVMContext), KDOnHost->kernarg_size);
     llvm::AttrBuilder AB(LLVMContext);
