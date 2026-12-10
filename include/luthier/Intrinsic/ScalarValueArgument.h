@@ -19,6 +19,7 @@
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_INTRINSIC_SCALAR_VALUE_ARGUMENT_H
 #define LUTHIER_INTRINSIC_SCALAR_VALUE_ARGUMENT_H
+#include <AMDGPUArgumentUsageInfo.h>
 #include <cstdint>
 
 namespace luthier {
@@ -58,36 +59,50 @@ template <ScalarValueArgument SA> struct ScalarValueArgumentInfo;
 template <> struct ScalarValueArgumentInfo<DISPATCH_ID> {
   static constexpr uint8_t NumLanes = 2;
   static constexpr auto NoAttrName = "amdgpu-no-dispatch-id";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::DISPATCH_ID;
 };
 
 template <> struct ScalarValueArgumentInfo<DISPATCH_PTR> {
   static constexpr uint8_t NumLanes = 2;
   static constexpr auto NoAttrName = "amdgpu-no-dispatch-ptr";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::DISPATCH_PTR;
 };
 
 template <> struct ScalarValueArgumentInfo<QUEUE_PTR> {
   static constexpr uint8_t NumLanes = 2;
   static constexpr auto NoAttrName = "amdgpu-no-queue-ptr";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::QUEUE_PTR;
 };
 
 template <> struct ScalarValueArgumentInfo<IMPLICIT_ARG_BUFFER> {
   static constexpr uint8_t NumLanes = 2;
   static constexpr auto NoAttrName = "amdgpu-no-implicitarg-ptr";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::IMPLICIT_ARG_PTR;
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_X> {
   static constexpr uint8_t NumLanes = 1;
   static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-x";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::WORKGROUP_ID_X;
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_Y> {
   static constexpr uint8_t NumLanes = 1;
   static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-y";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::WORKGROUP_ID_Y;
 };
 
 template <> struct ScalarValueArgumentInfo<WORKGROUP_ID_Z> {
   static constexpr uint8_t NumLanes = 1;
   static constexpr auto NoAttrName = "amdgpu-no-workgroup-id-z";
+  static constexpr auto PreloadEnumVal =
+      llvm::AMDGPUFunctionArgInfo::PreloadedValue::WORKGROUP_ID_Z;
 };
 
 } // namespace luthier
