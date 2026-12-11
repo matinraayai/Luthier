@@ -54,7 +54,11 @@ struct LauncherAccess : InstrumentedKernelLoaderAndLauncher {
   using LoadedKernelInfo =
       InstrumentedKernelLoaderAndLauncher::LoadedKernelInfo;
   using InstrumentedKernelLoaderAndLauncher::declaresHiddenArg;
+  using ExtendedKernargPrefix =
+      InstrumentedKernelLoaderAndLauncher::ExtendedKernargPrefix;
+  using InstrumentedKernelLoaderAndLauncher::buildInstrStackVSharp;
   using InstrumentedKernelLoaderAndLauncher::fillExtendedKernargBuffer;
+  using InstrumentedKernelLoaderAndLauncher::getNumWavesInDispatch;
   using InstrumentedKernelLoaderAndLauncher::writeHiddenKernelArguments;
 };
 
@@ -362,80 +366,61 @@ TEST(HiddenArguments, DetectsWhichArgumentsAKernelDeclares) {
 // Extended kernarg buffer composition
 //===----------------------------------------------------------------------===//
 //
-// The extended kernarg buffer is what the launcher stands up in front of an
-// instrumented dispatch when the patcher's kernarg expansion applies. Its
-// shape is a per-kernel flag away from the shape writeHiddenKernelArguments
-// already handles: either an 8-byte app-kernarg pointer prefixes the hidden
-// block, or the hidden block starts at offset 0. These tests exercise both
-// shapes against the composition helper.
+// The extended kernarg buffer is what the launcher stands up in front of every
+// instrumented dispatch: a 36-byte explicit prefix (app kernarg pointer,
+// instrumentation stack V#, per-wave stack size, original dispatch packet
+// pointer) followed by the hidden block at its metadata-declared offsets.
 
-TEST(ExtendedKernargBuffer, CopiesTheAppKernargPointerIntoTheFirstEightBytes) {
-  std::vector<uint8_t> Kernarg(256, 0);
-  const auto Packet = makeSingleWorkItemPacket();
-  TestQueue Queue;
-  const auto *AppKernarg = reinterpret_cast<const void *>(uintptr_t{0xCAFED00Du});
+using ExtendedKernargPrefix = LauncherAccess::ExtendedKernargPrefix;
 
-  llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/true, AppKernarg, /*HiddenArgs=*/{},
-      Packet, Queue.get(), {});
-  ASSERT_FALSE(static_cast<bool>(Err)) << llvm::toString(std::move(Err));
-  llvm::consumeError(std::move(Err));
-
-  EXPECT_EQ(read64(Kernarg, 0), reinterpret_cast<uint64_t>(AppKernarg));
+ExtendedKernargPrefix makeTestPrefix() {
+  ExtendedKernargPrefix Prefix;
+  Prefix.AppKernarg = reinterpret_cast<const void *>(uintptr_t{0xCAFED00Du});
+  Prefix.InstrStackVSharp = {0x11111111u, 0x22222222u, 0x33333333u,
+                             0x44444444u};
+  Prefix.PerWaveInstrStackSize = 0x5000u;
+  Prefix.OrigDispatchPacket =
+      reinterpret_cast<const void *>(uintptr_t{0x7F0000001040u});
+  return Prefix;
 }
 
-TEST(ExtendedKernargBuffer, LeavesTheFirstEightBytesUntouchedWithoutAPrefix) {
+TEST(ExtendedKernargBuffer, WritesEveryPrefixFieldAtItsOffset) {
   std::vector<uint8_t> Kernarg(256, 0);
   const auto Packet = makeSingleWorkItemPacket();
   TestQueue Queue;
-  const auto *AppKernarg = reinterpret_cast<const void *>(uintptr_t{0xCAFED00Du});
+  const ExtendedKernargPrefix Prefix = makeTestPrefix();
 
-  // Even with a non-null app kernarg address handed in, HasAppKernargPrefix
-  // == false means the extended buffer has no prefix slot; nothing must
-  // land in bytes [0, 8).
   llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/false, AppKernarg, /*HiddenArgs=*/{},
-      Packet, Queue.get(), {});
+      Kernarg, Prefix, /*HiddenArgs=*/{}, Packet, Queue.get(), {});
   ASSERT_FALSE(static_cast<bool>(Err)) << llvm::toString(std::move(Err));
   llvm::consumeError(std::move(Err));
 
-  EXPECT_EQ(read64(Kernarg, 0), 0u);
+  EXPECT_EQ(read64(Kernarg, 0), 0xCAFED00Du);
+  EXPECT_EQ(read32(Kernarg, 8), 0x11111111u);
+  EXPECT_EQ(read32(Kernarg, 12), 0x22222222u);
+  EXPECT_EQ(read32(Kernarg, 16), 0x33333333u);
+  EXPECT_EQ(read32(Kernarg, 20), 0x44444444u);
+  EXPECT_EQ(read32(Kernarg, 24), 0x5000u);
+  EXPECT_EQ(read64(Kernarg, 28), 0x7F0000001040u);
+  EXPECT_EQ(read32(Kernarg, 36), 0u) << "padding before the hidden block";
 }
 
 TEST(ExtendedKernargBuffer, WritesHiddenArgsAfterThePrefix) {
   std::vector<uint8_t> Kernarg(256, 0);
   const auto Packet = makeSingleWorkItemPacket();
   TestQueue Queue;
-  const auto *AppKernarg = reinterpret_cast<const void *>(uintptr_t{0xDEADBEEFu});
   const HiddenArgInfo Hidden[] = {
-      {ValueKind::HiddenBlockCountX, /*Offset=*/8, /*Size=*/4}};
+      {ValueKind::HiddenBlockCountX, /*Offset=*/40, /*Size=*/4}};
 
   llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/true, AppKernarg, Hidden, Packet,
-      Queue.get(), {});
+      Kernarg, makeTestPrefix(), Hidden, Packet, Queue.get(), {});
   ASSERT_FALSE(static_cast<bool>(Err)) << llvm::toString(std::move(Err));
   llvm::consumeError(std::move(Err));
 
-  EXPECT_EQ(read64(Kernarg, 0), reinterpret_cast<uint64_t>(AppKernarg))
+  EXPECT_EQ(read64(Kernarg, 0), 0xCAFED00Du)
       << "prefix must still be there after the hidden fill";
-  EXPECT_EQ(read32(Kernarg, 8), 1u)
+  EXPECT_EQ(read32(Kernarg, 40), 1u)
       << "single-workgroup dispatch means BlockCountX == 1";
-}
-
-TEST(ExtendedKernargBuffer, WritesHiddenArgsAtOffsetZeroWithoutAPrefix) {
-  std::vector<uint8_t> Kernarg(256, 0);
-  const auto Packet = makeSingleWorkItemPacket();
-  TestQueue Queue;
-  const HiddenArgInfo Hidden[] = {
-      {ValueKind::HiddenBlockCountX, /*Offset=*/0, /*Size=*/4}};
-
-  llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/false, /*AppKernargPtr=*/nullptr,
-      Hidden, Packet, Queue.get(), {});
-  ASSERT_FALSE(static_cast<bool>(Err)) << llvm::toString(std::move(Err));
-  llvm::consumeError(std::move(Err));
-
-  EXPECT_EQ(read32(Kernarg, 0), 1u);
 }
 
 TEST(ExtendedKernargBuffer, WritesTheAppKernargBufferPointerCorrectlyWhenNull) {
@@ -445,10 +430,11 @@ TEST(ExtendedKernargBuffer, WritesTheAppKernargBufferPointerCorrectlyWhenNull) {
   std::vector<uint8_t> Kernarg(256, 0xAB);
   const auto Packet = makeSingleWorkItemPacket();
   TestQueue Queue;
+  ExtendedKernargPrefix Prefix = makeTestPrefix();
+  Prefix.AppKernarg = nullptr;
 
   llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/true, /*AppKernargPtr=*/nullptr,
-      /*HiddenArgs=*/{}, Packet, Queue.get(), {});
+      Kernarg, Prefix, /*HiddenArgs=*/{}, Packet, Queue.get(), {});
   ASSERT_FALSE(static_cast<bool>(Err)) << llvm::toString(std::move(Err));
   llvm::consumeError(std::move(Err));
 
@@ -456,16 +442,14 @@ TEST(ExtendedKernargBuffer, WritesTheAppKernargBufferPointerCorrectlyWhenNull) {
 }
 
 TEST(ExtendedKernargBuffer, RejectsAPrefixThatWouldNotFitTheBuffer) {
-  std::vector<uint8_t> Kernarg(4, 0);
+  std::vector<uint8_t> Kernarg(ExtendedKernargPrefix::Size - 1, 0);
   const auto Packet = makeSingleWorkItemPacket();
   TestQueue Queue;
-  const auto *AppKernarg = reinterpret_cast<const void *>(uintptr_t{0x1000u});
 
   llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/true, AppKernarg, /*HiddenArgs=*/{},
-      Packet, Queue.get(), {});
+      Kernarg, makeTestPrefix(), /*HiddenArgs=*/{}, Packet, Queue.get(), {});
   EXPECT_TRUE(static_cast<bool>(Err))
-      << "a 4-byte buffer cannot hold the 8-byte prefix";
+      << "a 35-byte buffer cannot hold the 36-byte prefix";
   llvm::consumeError(std::move(Err));
 }
 
@@ -473,17 +457,109 @@ TEST(ExtendedKernargBuffer, SurfacesErrorsFromTheHiddenArgFill) {
   // If the composition wrote the prefix and then swallowed a downstream
   // hidden-arg error, the launcher would install a buffer whose implicit
   // args are partially filled. Verify the error propagates instead.
-  std::vector<uint8_t> Kernarg(32, 0);
+  std::vector<uint8_t> Kernarg(48, 0);
   const auto Packet = makeSingleWorkItemPacket();
   TestQueue Queue;
   const HiddenArgInfo Hidden[] = {
       {ValueKind::HiddenBlockCountX, /*Offset=*/64, /*Size=*/4}};
 
   llvm::Error Err = LauncherAccess::fillExtendedKernargBuffer(
-      Kernarg, /*HasAppKernargPrefix=*/false, /*AppKernargPtr=*/nullptr,
-      Hidden, Packet, Queue.get(), {});
+      Kernarg, makeTestPrefix(), Hidden, Packet, Queue.get(), {});
   EXPECT_TRUE(static_cast<bool>(Err));
   llvm::consumeError(std::move(Err));
+}
+
+//===----------------------------------------------------------------------===//
+// Instrumentation stack sizing and descriptor
+//===----------------------------------------------------------------------===//
+
+hsa_kernel_dispatch_packet_t makePacket(uint32_t GX, uint32_t GY, uint32_t GZ,
+                                        uint16_t WX, uint16_t WY,
+                                        uint16_t WZ) {
+  hsa_kernel_dispatch_packet_t Packet{};
+  Packet.setup = 3u << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+  Packet.grid_size_x = GX;
+  Packet.grid_size_y = GY;
+  Packet.grid_size_z = GZ;
+  Packet.workgroup_size_x = WX;
+  Packet.workgroup_size_y = WY;
+  Packet.workgroup_size_z = WZ;
+  return Packet;
+}
+
+uint64_t numWaves(const hsa_kernel_dispatch_packet_t &Packet,
+                  uint32_t WaveSize) {
+  auto NOrErr = LauncherAccess::getNumWavesInDispatch(Packet, WaveSize);
+  EXPECT_FALSE(!NOrErr) << llvm::toString(NOrErr.takeError());
+  return NOrErr ? *NOrErr : 0;
+}
+
+TEST(InstrStack, CountsTheWavesOfAnEvenGrid) {
+  // 4 x 2 x 1 work-groups of 128 x 1 x 1 work-items.
+  const auto Packet = makePacket(512, 2, 1, 128, 1, 1);
+  EXPECT_EQ(numWaves(Packet, 64), 8u * 2u);
+  EXPECT_EQ(numWaves(Packet, 32), 8u * 4u);
+}
+
+TEST(InstrStack, CountsTrailingPartialWorkGroupsAsWholeOnes) {
+  // ceil(100/64) x ceil(10/4) x ceil(3/2) = 2 x 3 x 2 work-groups, each of
+  // 64 * 4 * 2 = 512 work-items = 8 wave64s.
+  const auto Packet = makePacket(100, 10, 3, 64, 4, 2);
+  EXPECT_EQ(numWaves(Packet, 64), 2u * 3u * 2u * 8u);
+}
+
+TEST(InstrStack, RoundsAPartialWavefrontUp) {
+  // A 65-work-item work-group needs two wave64s.
+  const auto Packet = makePacket(65, 1, 1, 65, 1, 1);
+  EXPECT_EQ(numWaves(Packet, 64), 2u);
+}
+
+TEST(InstrStack, RejectsAZeroSizedDispatch) {
+  const auto Packet = makePacket(0, 1, 1, 64, 1, 1);
+  auto NOrErr = LauncherAccess::getNumWavesInDispatch(Packet, 64);
+  EXPECT_TRUE(!NOrErr);
+  llvm::consumeError(NOrErr.takeError());
+}
+
+TEST(InstrStack, BuildsTheGfx9DescriptorLikeROCr) {
+  const auto V = LauncherAccess::buildInstrStackVSharp(
+      /*GfxMajor=*/9, /*FullProfile=*/false, 0x0000123456789000u,
+      /*NumRecords=*/0x10000u, /*WaveSize=*/64);
+  EXPECT_EQ(V[0], 0x56789000u);
+  EXPECT_EQ(V[1], 0x80001234u) << "BASE_HI | SWIZZLE_ENABLE";
+  EXPECT_EQ(V[2], 0x10000u);
+  // DST_SEL XYZW, NUM_FORMAT UINT, DATA_FORMAT 32, ELEMENT_SIZE 4,
+  // INDEX_STRIDE 64, ADD_TID_ENABLE.
+  EXPECT_EQ(V[3], 0x00EA4FACu);
+}
+
+TEST(InstrStack, SetsTheGfx9ATCBitOnFullProfileAgents) {
+  const auto V = LauncherAccess::buildInstrStackVSharp(9, /*FullProfile=*/true,
+                                                       0, 0, 64);
+  EXPECT_EQ(V[3] & (1u << 24), 1u << 24);
+}
+
+TEST(InstrStack, PicksTheGfx10PlusIndexStrideFromTheWaveSize) {
+  for (unsigned Major : {10u, 11u, 12u}) {
+    const auto V64 = LauncherAccess::buildInstrStackVSharp(Major, false, 0, 0,
+                                                           /*WaveSize=*/64);
+    const auto V32 = LauncherAccess::buildInstrStackVSharp(Major, false, 0, 0,
+                                                           /*WaveSize=*/32);
+    EXPECT_EQ((V64[3] >> 21) & 3u, 3u) << "gfx" << Major;
+    EXPECT_EQ((V32[3] >> 21) & 3u, 2u) << "gfx" << Major;
+    EXPECT_EQ(V64[3] & (1u << 23), 1u << 23) << "ADD_TID_ENABLE";
+    EXPECT_EQ((V64[3] >> 28) & 3u, 2u) << "OOB_SELECT";
+    EXPECT_EQ((V64[3] >> 12) & 0x3fu, 0x14u) << "FORMAT 32_UINT";
+  }
+  EXPECT_EQ(LauncherAccess::buildInstrStackVSharp(10, false, 0, 0, 64)[3] &
+                (1u << 24),
+            1u << 24)
+      << "RESOURCE_LEVEL on gfx10";
+  EXPECT_EQ(LauncherAccess::buildInstrStackVSharp(10, false, 0, 0, 64)[1],
+            1u << 31);
+  EXPECT_EQ(LauncherAccess::buildInstrStackVSharp(11, false, 0, 0, 64)[1],
+            1u << 30)
+      << "gfx11 moved SWIZZLE_ENABLE to a 2-bit field at bit 30";
 }
 
 //===----------------------------------------------------------------------===//

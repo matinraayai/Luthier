@@ -44,6 +44,7 @@
 #include "luthier/Rocprofiler/ApiTableSnapshot.h"
 #include "luthier/Rocprofiler/RocprofilerSdkLibrary.h"
 
+#include <cstring>
 #include <gtest/gtest.h>
 
 #include <llvm/ADT/SmallVector.h>
@@ -784,10 +785,11 @@ TEST_F(InstrumentedKernelLoaderE2E, OverrideNeverLowersTheScratchRequest) {
       << "the override must not shrink what the caller already reserved";
 }
 
-// The instrumented kernel expects an extended kernarg buffer: an 8-byte app
-// kernarg prefix followed by the COV5 hidden block. Verify the loader stands
-// one up, points the packet at it, and copies the original kernarg pointer
-// into the prefix.
+// The instrumented kernel expects an extended kernarg buffer: the 36-byte
+// prefix (app kernarg pointer, instrumentation stack V#, per-wave stack size,
+// original dispatch packet pointer) followed by the COV5 hidden block. Verify
+// the loader stands one up with a per-launch instrumentation stack behind it,
+// points the packet at it, and fills the prefix.
 TEST_F(InstrumentedKernelLoaderE2E, OverrideBuildsAnExtendedKernargBuffer) {
   auto LoadedOrErr = Loader->loadInstrumented(relocatableCopy(), originalKD());
   ASSERT_TRUE(static_cast<bool>(LoadedOrErr))
@@ -801,8 +803,15 @@ TEST_F(InstrumentedKernelLoaderE2E, OverrideBuildsAnExtendedKernargBuffer) {
   OwnedQueue Queue(*CoreSnapshot, Agent);
   ASSERT_FALSE(static_cast<bool>(Queue.takeError()));
   hsa_kernel_dispatch_packet_t Packet = makeDispatchPacket();
+  // A grid with trailing partial work-groups in x and y.
+  Packet.setup = 2u << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+  Packet.grid_size_x = 1000;
+  Packet.grid_size_y = 3;
+  Packet.workgroup_size_x = 256;
+  Packet.workgroup_size_y = 2;
   Packet.kernel_object = reinterpret_cast<uint64_t>(originalKD());
   Packet.kernarg_address = AppKernargAddress;
+  const hsa_kernel_dispatch_packet_t OrigPacket = Packet;
 
   auto BufOrErr = Loader->overrideWithInstrumented(Packet, *Queue);
   ASSERT_TRUE(static_cast<bool>(BufOrErr))
@@ -811,15 +820,44 @@ TEST_F(InstrumentedKernelLoaderE2E, OverrideBuildsAnExtendedKernargBuffer) {
 
   ASSERT_FALSE(Buf.empty());
   ASSERT_NE(Buf.getKernargAddress(), nullptr);
+  ASSERT_NE(Buf.getInstrStackAddress(), nullptr);
   EXPECT_EQ(Packet.kernarg_address, Buf.getKernargAddress())
       << "the packet must point at the extended buffer, not the app's kernarg";
 
-  const void *Prefix = nullptr;
+  struct __attribute__((packed)) {
+    uint64_t AppKernarg;
+    uint32_t VSharp[4];
+    uint32_t PerWave;
+    uint64_t OrigDispatch;
+  } Prefix;
+  static_assert(sizeof(Prefix) == 36);
   ASSERT_FALSE(static_cast<bool>(
       hsa::memoryCopy(CoreSnapshot->getTable(), &Prefix,
                       Buf.getKernargAddress(), sizeof(Prefix))));
-  EXPECT_EQ(Prefix, AppKernargAddress)
+  EXPECT_EQ(Prefix.AppKernarg, reinterpret_cast<uint64_t>(AppKernargAddress))
       << "the extended buffer's prefix must hold the original kernarg address";
+
+  const uint64_t StackBase =
+      reinterpret_cast<uint64_t>(Buf.getInstrStackAddress());
+  EXPECT_EQ(Prefix.VSharp[0], static_cast<uint32_t>(StackBase));
+  EXPECT_EQ(Prefix.VSharp[1] & 0xffffu,
+            static_cast<uint32_t>(StackBase >> 32) & 0xffffu);
+  EXPECT_NE(Prefix.PerWave, 0u);
+  EXPECT_EQ(Prefix.PerWave % 256u, 0u)
+      << "a whole number of 4-byte rows across the wavefront";
+  // ceil(1000/256) x ceil(3/2) = 4 x 2 work-groups of 512 work-items each,
+  // i.e. at least 8 wave64s per work-group (16 wave32s, each half the size).
+  EXPECT_GE(uint64_t{Prefix.VSharp[2]},
+            uint64_t{8} * (512 / 64) * Prefix.PerWave)
+      << "NUM_RECORDS must cover every wavefront of the dispatch";
+
+  hsa_kernel_dispatch_packet_t PacketCopy;
+  ASSERT_FALSE(static_cast<bool>(hsa::memoryCopy(
+      CoreSnapshot->getTable(), &PacketCopy,
+      reinterpret_cast<void *>(Prefix.OrigDispatch), sizeof(PacketCopy))));
+  EXPECT_EQ(std::memcmp(&PacketCopy, &OrigPacket, sizeof(PacketCopy)), 0)
+      << "the original dispatch packet pointer must point at the packet as "
+         "the app submitted it";
 
   // Explicit release is what the caller uses in a completion callback; verify
   // it succeeds and empties the handle.
@@ -827,6 +865,7 @@ TEST_F(InstrumentedKernelLoaderE2E, OverrideBuildsAnExtendedKernargBuffer) {
   EXPECT_FALSE(static_cast<bool>(Rel)) << llvm::toString(std::move(Rel));
   llvm::consumeError(std::move(Rel));
   EXPECT_TRUE(Buf.empty());
+  EXPECT_EQ(Buf.getInstrStackAddress(), nullptr);
 }
 
 // A second release from the same handle is a no-op — the RAII destructor

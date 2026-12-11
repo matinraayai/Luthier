@@ -33,8 +33,11 @@
 #include "luthier/Linker/Linker.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
 #include "luthier/Object/ObjectFileUtils.h"
+#include "luthier/ToolCodeGen/MIRConvenience.h"
+#include <Utils/AMDGPUBaseInfo.h>
 
 #include <cstring>
+#include <limits>
 #include <hsa/amd_hsa_queue.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallSet.h>
@@ -42,7 +45,11 @@
 #include <llvm/BinaryFormat/ELF.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Object/SymbolicFile.h>
+#include <llvm/MC/MCSubtargetInfo.h>
+#include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/AMDHSAKernelDescriptor.h>
+#include <llvm/Support/CommandLine.h>
+#include <llvm/Support/MathExtras.h>
 #include <llvm/Support/Debug.h>
 #include <llvm/Support/Format.h>
 #include <llvm/Support/FormatVariadic.h>
@@ -55,6 +62,16 @@
 #define DEBUG_TYPE "luthier-instrumented-kernel-loader-and-launcher"
 
 namespace luthier {
+
+/// Per-wavefront size of the instrumentation stack every instrumented
+/// dispatch is launched with; see \c getPerWaveInstrStackSize .
+static llvm::cl::opt<uint32_t> InstrScratchBytesPerWave(
+    "luthier-instr-scratch-bytes-per-wave",
+    llvm::cl::desc("Bytes of instrumentation stack (scratch) given to every "
+                   "wavefront of an instrumented dispatch. Must be a multiple "
+                   "of 4 x the wavefront size. 0 (the default) sizes it to "
+                   "spill every VGPR, AGPR and SGPR of one wavefront"),
+    llvm::cl::init(0));
 
 namespace {
 
@@ -336,69 +353,110 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
                     Packet.kernel_object, Preset)));
   const LoadedKernelInfo &K = *Rec.Kernel;
 
-  // Snapshot the app's kernarg pointer before overwriting Packet.kernarg_address
-  // below; it is what goes into the extended buffer's app-kernarg prefix slot
-  // when the instrumented kernel expects one.
-  const void *AppKernargPtr = Packet.kernarg_address;
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      K.HasExtendedKernargPrefix,
+      llvm::formatv("The instrumented kernel cached for kernel_object {0:x} "
+                    "preset {1} does not take the {2}-byte extended kernarg "
+                    "prefix as its first explicit argument",
+                    Packet.kernel_object, Preset,
+                    ExtendedKernargPrefix::Size)));
 
-  Packet.kernel_object = K.KDDeviceAddress;
+  // Snapshot the packet as the app submitted it before rewriting it; the
+  // instrumented kernel hands a copy of it to the app code and to the
+  // instrumentation as the dispatch packet.
+  const hsa_kernel_dispatch_packet_t OrigPacket = Packet;
 
-  // Luthier's instrumentation stack occupies the bottom of every work-item's
-  // private segment and the application's own frame is displaced above it by
-  // `RebaseAppScratchAccessesPass`, so the dispatch has to ask for that much
-  // more than it otherwise would. The reserve is the difference the target
-  // module patcher already baked into the instrumented kernel descriptor's
-  // fixed size, which is why it can be recovered here rather than plumbed
-  // through: `KD` still points at the *original* descriptor, the packet's
-  // `kernel_object` having only just been overwritten.
-  //
-  // Adding it to the incoming request rather than taking a max with the fixed
-  // size is what keeps a dynamic-stack kernel correct: there the HIP runtime
-  // has already sized the request from the application's own worst case, and
-  // the displaced frame needs all of it plus the reserve on top.
-  const uint32_t InstrPrivateSegmentReserve =
-      K.KDHostAddress->private_segment_fixed_size >
-              KD->private_segment_fixed_size
-          ? K.KDHostAddress->private_segment_fixed_size -
-                KD->private_segment_fixed_size
-          : 0;
-  Packet.private_segment_size = std::max<uint32_t>(
-      Packet.private_segment_size + InstrPrivateSegmentReserve,
-      K.KDHostAddress->private_segment_fixed_size);
+  const llvm::amdhsa::kernel_descriptor_t &InstrKD = *K.KDHostAddress;
+  const uint32_t WaveSize =
+      AMDHSA_BITS_GET(
+          InstrKD.kernel_code_properties,
+          llvm::amdhsa::KERNEL_CODE_PROPERTY_ENABLE_WAVEFRONT_SIZE32) != 0
+          ? 32
+          : 64;
 
-  const uint32_t KernargSize = K.KDHostAddress->kernarg_size;
-  // An instrumented kernel with a zero-byte kernarg segment has neither an
-  // app-kernarg prefix nor any hidden args, so there is nothing to build and
-  // nothing to install. Leave Packet.kernarg_address alone (a caller that
-  // reused a stale AQL packet from a prior dispatch would still hold whatever
-  // the app had put there; that is the app's business).
-  if (KernargSize == 0)
-    return ExtendedKernargBuffer{};
-
-  // The patcher only expands the kernarg layout when a payload uses
-  // \c IMPLICIT_ARG_BUFFER (see the docstring on this method and
-  // \ref extended_kernarg_abi). When it did not expand, the instrumented
-  // kernel's metadata still matches the app's kernarg layout, and the
-  // dispatch runs off \c Packet.kernarg_address as the app filled it in.
-  // Rewriting it here would hand the kernel a mis-shaped buffer whose
-  // "app args" slots contain nothing.
-  if (!K.HasAppKernargPrefix)
-    return ExtendedKernargBuffer{};
+  // Size the dispatch's instrumentation stack: one per-wave slice for every
+  // wavefront the dispatch launches, indexed the way the kernel's prologue
+  // indexes them.
+  auto InfoOrErr = getAgentInstrStackInfo(Rec.Agent);
+  LUTHIER_RETURN_ON_ERROR(InfoOrErr.takeError());
+  const AgentInstrStackInfo &Info = *InfoOrErr;
+  auto PerWaveOrErr = getPerWaveInstrStackSize(Info, WaveSize);
+  LUTHIER_RETURN_ON_ERROR(PerWaveOrErr.takeError());
+  const uint32_t PerWave = *PerWaveOrErr;
+  auto NumWavesOrErr = getNumWavesInDispatch(Packet, WaveSize);
+  LUTHIER_RETURN_ON_ERROR(NumWavesOrErr.takeError());
+  bool Overflowed = false;
+  const uint64_t InstrStackSize =
+      llvm::SaturatingMultiply(*NumWavesOrErr, uint64_t{PerWave}, &Overflowed);
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      !Overflowed,
+      llvm::formatv("The instrumentation stack of kernel_object {0:x} "
+                    "({1} wavefronts x {2} bytes) overflows 64 bits",
+                    Packet.kernel_object, *NumWavesOrErr, PerWave)));
 
   const auto Core = CoreApi.getTable();
-  auto KernargRegionOrErr = hsa::agentFindKernargRegion(Core, Rec.Agent);
-  LUTHIER_RETURN_ON_ERROR(KernargRegionOrErr.takeError());
+  const auto AmdExtTbl = AmdExt.getTable();
+
+  auto InstrStackOrErr =
+      hsa::memoryPoolAllocate(AmdExtTbl, Info.Pool, InstrStackSize);
+  if (!InstrStackOrErr)
+    return llvm::joinErrors(
+        InstrStackOrErr.takeError(),
+        LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+            "Failed to allocate the {0}-byte instrumentation stack of "
+            "kernel_object {1:x} ({2} wavefronts x {3} bytes); consider "
+            "lowering -luthier-instr-scratch-bytes-per-wave",
+            InstrStackSize, Packet.kernel_object, *NumWavesOrErr, PerWave)));
+  void *InstrStack = *InstrStackOrErr;
+  auto FreeInstrStack = [&](llvm::Error Err) {
+    return llvm::joinErrors(std::move(Err),
+                            hsa::memoryPoolFree(AmdExtTbl, InstrStack));
+  };
+
+  // The kernarg segment, followed by the copy of the original dispatch
+  // packet at the next 64-byte boundary.
+  const uint32_t KernargSize = InstrKD.kernarg_size;
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-      KernargRegionOrErr->has_value(),
-      llvm::formatv("No kernarg region on agent {0:x} to back the {1}-byte "
-                    "extended kernarg for kernel_object {2:x}",
-                    Rec.Agent.handle, KernargSize, Packet.kernel_object)));
+      KernargSize >= ExtendedKernargPrefix::Size,
+      llvm::formatv("The {0}-byte kernarg segment of the instrumented kernel "
+                    "for kernel_object {1:x} cannot hold the {2}-byte "
+                    "extended kernarg prefix",
+                    KernargSize, Packet.kernel_object,
+                    ExtendedKernargPrefix::Size)));
+  const uint64_t OrigPacketOffset =
+      llvm::alignTo(KernargSize, alignof(hsa_kernel_dispatch_packet_t));
+  const uint64_t ExtAllocSize =
+      OrigPacketOffset + sizeof(hsa_kernel_dispatch_packet_t);
+
+  auto KernargRegionOrErr = hsa::agentFindKernargRegion(Core, Rec.Agent);
+  if (!KernargRegionOrErr)
+    return FreeInstrStack(KernargRegionOrErr.takeError());
+  if (!KernargRegionOrErr->has_value())
+    return FreeInstrStack(LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "No kernarg region on agent {0:x} to back the {1}-byte "
+        "extended kernarg for kernel_object {2:x}",
+        Rec.Agent.handle, ExtAllocSize, Packet.kernel_object)));
 
   auto AllocOrErr =
-      hsa::memoryAllocate(Core, **KernargRegionOrErr, KernargSize);
-  LUTHIER_RETURN_ON_ERROR(AllocOrErr.takeError());
+      hsa::memoryAllocate(Core, **KernargRegionOrErr, ExtAllocSize);
+  if (!AllocOrErr)
+    return FreeInstrStack(AllocOrErr.takeError());
   void *ExtPtr = *AllocOrErr;
-  std::memset(ExtPtr, 0, KernargSize);
+  std::memset(ExtPtr, 0, ExtAllocSize);
+  auto *OrigPacketCopy = reinterpret_cast<hsa_kernel_dispatch_packet_t *>(
+      static_cast<uint8_t *>(ExtPtr) + OrigPacketOffset);
+  std::memcpy(OrigPacketCopy, &OrigPacket, sizeof(OrigPacket));
+
+  ExtendedKernargPrefix Prefix;
+  Prefix.AppKernarg = OrigPacket.kernarg_address;
+  Prefix.InstrStackVSharp = buildInstrStackVSharp(
+      Info.GfxMajor, Info.FullProfile,
+      reinterpret_cast<uint64_t>(InstrStack),
+      static_cast<uint32_t>(
+          std::min<uint64_t>(InstrStackSize, std::numeric_limits<uint32_t>::max())),
+      WaveSize);
+  Prefix.PerWaveInstrStackSize = PerWave;
+  Prefix.OrigDispatchPacket = OrigPacketCopy;
 
   // Wire in the record-scoped buffers if either is present. Both were sized
   // for a single-wave ctor/dtor dispatch; a many-wave instrumented kernel
@@ -416,39 +474,247 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
   if (auto Err = fillExtendedKernargBuffer(
           llvm::MutableArrayRef<uint8_t>(static_cast<uint8_t *>(ExtPtr),
                                          KernargSize),
-          K.HasAppKernargPrefix, AppKernargPtr, K.HiddenArgs, Packet, Queue,
-          Buffers)) {
-    llvm::consumeError(hsa::memoryFree(Core, ExtPtr));
-    return std::move(Err);
+          Prefix, K.HiddenArgs, Packet, Queue, Buffers)) {
+    return FreeInstrStack(
+        llvm::joinErrors(std::move(Err), hsa::memoryFree(Core, ExtPtr)));
   }
 
+  // Only now rewrite the packet, so that a failure above leaves it as the
+  // app submitted it.
+  Packet.kernel_object = K.KDDeviceAddress;
+  // Instrumentation runs on its own stack buffer, not in the private
+  // segment, so the dispatch only has to satisfy the instrumented kernel's
+  // own fixed size.
+  Packet.private_segment_size = std::max<uint32_t>(
+      Packet.private_segment_size, InstrKD.private_segment_fixed_size);
   Packet.kernarg_address = ExtPtr;
-  return ExtendedKernargBuffer(this, ExtPtr);
+  return ExtendedKernargBuffer(this, ExtPtr, InstrStack);
 }
 
 llvm::Error InstrumentedKernelLoaderAndLauncher::releaseExtendedKernargBuffer(
-    void *Ptr) {
-  if (Ptr == nullptr)
-    return llvm::Error::success();
-  return hsa::memoryFree(CoreApi.getTable(), Ptr);
+    void *Kernarg, void *InstrStack) {
+  llvm::Error Err = llvm::Error::success();
+  if (Kernarg != nullptr)
+    Err = llvm::joinErrors(std::move(Err),
+                           hsa::memoryFree(CoreApi.getTable(), Kernarg));
+  if (InstrStack != nullptr)
+    Err = llvm::joinErrors(std::move(Err),
+                           hsa::memoryPoolFree(AmdExt.getTable(), InstrStack));
+  return Err;
 }
 
 llvm::Error InstrumentedKernelLoaderAndLauncher::fillExtendedKernargBuffer(
-    llvm::MutableArrayRef<uint8_t> Kernarg, bool HasAppKernargPrefix,
-    const void *AppKernargPtr, llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
+    llvm::MutableArrayRef<uint8_t> Kernarg, const ExtendedKernargPrefix &Prefix,
+    llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
     const hsa_kernel_dispatch_packet_t &Packet, const hsa_queue_t &Queue,
     const HiddenArgBufferAddresses &Buffers) {
-  if (HasAppKernargPrefix) {
-    LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-        Kernarg.size() >= sizeof(void *),
-        llvm::formatv(
-            "Extended kernarg buffer is {0} byte(s), too small to hold the "
-            "{1}-byte app kernarg prefix the instrumented kernel expects",
-            Kernarg.size(), sizeof(void *))));
-    std::memcpy(Kernarg.data(), &AppKernargPtr, sizeof(void *));
-  }
+  using P = ExtendedKernargPrefix;
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      Kernarg.size() >= P::Size,
+      llvm::formatv(
+          "Extended kernarg buffer is {0} byte(s), too small to hold the "
+          "{1}-byte extended kernarg prefix the instrumented kernel expects",
+          Kernarg.size(), P::Size)));
+  const uint64_t AppKernarg = reinterpret_cast<uintptr_t>(Prefix.AppKernarg);
+  const uint64_t OrigDispatch =
+      reinterpret_cast<uintptr_t>(Prefix.OrigDispatchPacket);
+  std::memcpy(Kernarg.data() + P::AppKernargPtrOffset, &AppKernarg,
+              sizeof(AppKernarg));
+  std::memcpy(Kernarg.data() + P::InstrStackVSharpOffset,
+              Prefix.InstrStackVSharp.data(), sizeof(Prefix.InstrStackVSharp));
+  std::memcpy(Kernarg.data() + P::PerWaveInstrStackSizeOffset,
+              &Prefix.PerWaveInstrStackSize,
+              sizeof(Prefix.PerWaveInstrStackSize));
+  std::memcpy(Kernarg.data() + P::OrigDispatchPtrOffset, &OrigDispatch,
+              sizeof(OrigDispatch));
   return writeHiddenKernelArguments(Kernarg, HiddenArgs, Packet, Queue,
                                     Buffers);
+}
+
+//===----------------------------------------------------------------------===//
+// Instrumentation stack
+//===----------------------------------------------------------------------===//
+
+llvm::Expected<const InstrumentedKernelLoaderAndLauncher::AgentInstrStackInfo &>
+InstrumentedKernelLoaderAndLauncher::getAgentInstrStackInfo(hsa_agent_t Agent) {
+  auto It = AgentInstrStackInfos.find(Agent.handle);
+  if (It != AgentInstrStackInfos.end())
+    return It->second;
+
+  const auto Core = CoreApi.getTable();
+  AgentInstrStackInfo Info;
+
+  llvm::SmallVector<hsa_isa_t, 1> ISAs;
+  LUTHIER_RETURN_ON_ERROR(hsa::agentGetSupportedISAs(Core, Agent, ISAs));
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      !ISAs.empty(),
+      llvm::formatv("Agent {0:x} does not support any ISA, so its "
+                    "instrumentation stack cannot be described",
+                    Agent.handle)));
+  auto TTOrErr = hsa::isaGetTargetTriple(Core, ISAs.front());
+  LUTHIER_RETURN_ON_ERROR(TTOrErr.takeError());
+  auto CPUOrErr = hsa::isaGetGPUName(Core, ISAs.front());
+  LUTHIER_RETURN_ON_ERROR(CPUOrErr.takeError());
+  auto FSOrErr = hsa::isaGetSubTargetFeatures(Core, ISAs.front());
+  LUTHIER_RETURN_ON_ERROR(FSOrErr.takeError());
+
+  Info.GfxMajor = llvm::AMDGPU::getIsaVersion(*CPUOrErr).Major;
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      Info.GfxMajor >= 9,
+      llvm::formatv("Agent {0:x} ({1}) predates gfx9; Luthier's "
+                    "instrumentation stack does not support it",
+                    Agent.handle, *CPUOrErr)));
+
+  hsa_profile_t Profile;
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
+      Core.callFunction<hsa_agent_get_info>(Agent, HSA_AGENT_INFO_PROFILE,
+                                            &Profile),
+      llvm::formatv("Failed to query the profile of agent {0:x}",
+                    Agent.handle)));
+  Info.FullProfile = Profile == HSA_PROFILE_FULL;
+
+  // The register file of one wavefront, as the AMDGPU backend describes the
+  // agent's subtarget.
+  std::string TgtErr;
+  const llvm::Target *TheTarget =
+      llvm::TargetRegistry::lookupTarget(*TTOrErr, TgtErr);
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      TheTarget != nullptr,
+      llvm::formatv("TargetRegistry::lookupTarget failed for triple {0}: {1} "
+                    "(is the AMDGPU target registered?)",
+                    TTOrErr->str(), TgtErr)));
+  std::unique_ptr<llvm::MCSubtargetInfo> STI(TheTarget->createMCSubtargetInfo(
+      *TTOrErr, *CPUOrErr, FSOrErr->getString()));
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      STI != nullptr,
+      llvm::formatv("createMCSubtargetInfo returned nullptr for {0}",
+                    *CPUOrErr)));
+  namespace IsaInfo = llvm::AMDGPU::IsaInfo;
+  const unsigned ArchVGPRs = IsaInfo::getAddressableNumArchVGPRs(*STI);
+  // On gfx90a+ the addressable VGPRs already include the AGPRs of the
+  // unified register file; on gfx908 the AGPRs are a separate file of the
+  // same size as the arch VGPR file.
+  unsigned VGPRs =
+      std::max(IsaInfo::getAddressableNumVGPRs(*STI,
+                                               /*DynamicVGPRBlockSize=*/0),
+               ArchVGPRs);
+  if (llvm::AMDGPU::hasMAIInsts(*STI) && !llvm::AMDGPU::isGFX90A(*STI))
+    VGPRs += ArchVGPRs;
+  const unsigned SGPRs =
+      IsaInfo::getMaxNumSGPRs(*STI, /*WavesPerEU=*/1, /*Addressable=*/true) +
+      IsaInfo::getNumExtraSGPRs(*STI, /*VCCUsed=*/true, /*FlatScrUsed=*/true,
+                                /*XNACKUsed=*/true);
+  Info.RegisterSpillBytesPerLane = static_cast<uint32_t>(llvm::alignTo(
+      InstrumentationSlotsReservation + 4 * (VGPRs + SGPRs), 16));
+
+  auto PoolOrErr = hsa::agentFindCoarseGrainedPool(AmdExt.getTable(), Agent);
+  LUTHIER_RETURN_ON_ERROR(PoolOrErr.takeError());
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      PoolOrErr->has_value(),
+      llvm::formatv("Agent {0:x} exposes no coarse-grained memory pool to "
+                    "back instrumentation stacks",
+                    Agent.handle)));
+  Info.Pool = **PoolOrErr;
+
+  LLVM_DEBUG(luthier::dbgs()
+             << llvm::formatv(
+                    "[InstrumentedKernelLoaderAndLauncher] agent {0:x} ({1}): "
+                    "{2} VGPRs + {3} SGPRs per wave, {4} instrumentation "
+                    "stack bytes per lane by default\n",
+                    Agent.handle, *CPUOrErr, VGPRs, SGPRs,
+                    Info.RegisterSpillBytesPerLane));
+  return AgentInstrStackInfos.try_emplace(Agent.handle, Info).first->second;
+}
+
+llvm::Expected<uint32_t>
+InstrumentedKernelLoaderAndLauncher::getPerWaveInstrStackSize(
+    const AgentInstrStackInfo &Info, uint32_t WaveSize) {
+  if (InstrScratchBytesPerWave == 0)
+    return Info.RegisterSpillBytesPerLane * WaveSize;
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      InstrScratchBytesPerWave % (4 * WaveSize) == 0,
+      llvm::formatv("-luthier-instr-scratch-bytes-per-wave={0} is not a "
+                    "multiple of {1} (4 bytes x {2} lanes)",
+                    InstrScratchBytesPerWave.getValue(), 4 * WaveSize,
+                    WaveSize)));
+  return InstrScratchBytesPerWave.getValue();
+}
+
+llvm::Expected<uint64_t> InstrumentedKernelLoaderAndLauncher::getNumWavesInDispatch(
+    const hsa_kernel_dispatch_packet_t &Packet, uint32_t WaveSize) {
+  const uint64_t Grid[3] = {Packet.grid_size_x, Packet.grid_size_y,
+                            Packet.grid_size_z};
+  const uint64_t Group[3] = {Packet.workgroup_size_x, Packet.workgroup_size_y,
+                             Packet.workgroup_size_z};
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      WaveSize != 0, "The wavefront size of a dispatch cannot be zero"));
+  uint64_t NumBlocks = 1;
+  for (unsigned D = 0; D < 3; ++D) {
+    LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+        Grid[D] != 0 && Group[D] != 0,
+        llvm::formatv("Dispatch has a zero grid ({0}) or work-group ({1}) "
+                      "size in dimension {2}",
+                      Grid[D], Group[D], D)));
+    bool Overflowed = false;
+    NumBlocks = llvm::SaturatingMultiply(
+        NumBlocks, llvm::divideCeil(Grid[D], Group[D]), &Overflowed);
+    LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+        !Overflowed,
+        "The number of work-groups in the dispatch overflows 64 bits"));
+  }
+  const uint64_t WavesPerBlock =
+      llvm::divideCeil(Group[0] * Group[1] * Group[2], WaveSize);
+  bool Overflowed = false;
+  const uint64_t NumWaves =
+      llvm::SaturatingMultiply(NumBlocks, WavesPerBlock, &Overflowed);
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      !Overflowed,
+      "The number of wavefronts in the dispatch overflows 64 bits"));
+  return NumWaves;
+}
+
+std::array<uint32_t, 4> InstrumentedKernelLoaderAndLauncher::buildInstrStackVSharp(
+    unsigned GfxMajor, bool FullProfile, uint64_t Base, uint32_t NumRecords,
+    uint32_t WaveSize) {
+  // Field values, as named in ROCr's registers.h.
+  constexpr uint32_t SqSelX = 4, SqSelY = 5, SqSelZ = 6, SqSelW = 7;
+  constexpr uint32_t BufNumFormatUInt = 4;
+  constexpr uint32_t BufDataFormat32 = 4;
+  constexpr uint32_t BufFormat32UInt = 0x14;
+  constexpr uint32_t SqRsrcBuf = 0;
+  /// INDEX_STRIDE encodes 8 << value lanes.
+  const uint32_t IndexStride = WaveSize == 32 ? 2 : 3;
+
+  std::array<uint32_t, 4> V{};
+  // Word 0: BASE_ADDRESS[31:0].
+  V[0] = static_cast<uint32_t>(Base);
+  // Word 1: BASE_ADDRESS_HI[15:0], STRIDE[29:16] = 0, and SWIZZLE_ENABLE at
+  // bit 31 (a 1-bit field) before gfx11, bits [31:30] (a 2-bit field) from
+  // gfx11.
+  V[1] = static_cast<uint32_t>(Base >> 32) & 0xffff;
+  V[1] |= GfxMajor >= 11 ? (1u << 30) : (1u << 31);
+  // Word 2: NUM_RECORDS.
+  V[2] = NumRecords;
+  // Word 3.
+  uint32_t W3 = SqSelX | (SqSelY << 3) | (SqSelZ << 6) | (SqSelW << 9);
+  if (GfxMajor <= 9) {
+    W3 |= BufNumFormatUInt << 12;
+    W3 |= BufDataFormat32 << 15;
+    W3 |= 1u << 19; // ELEMENT_SIZE = 4 bytes
+    W3 |= 3u << 21; // INDEX_STRIDE = 64; gfx9 only runs wave64
+    W3 |= 1u << 23; // ADD_TID_ENABLE
+    W3 |= (FullProfile ? 1u : 0u) << 24; // ATC
+  } else {
+    W3 |= BufFormat32UInt << 12;
+    W3 |= IndexStride << 21;
+    W3 |= 1u << 23; // ADD_TID_ENABLE
+    if (GfxMajor == 10)
+      W3 |= 1u << 24; // RESOURCE_LEVEL
+    W3 |= 2u << 28;   // OOB_SELECT: no bounds check in swizzle mode
+  }
+  W3 |= SqRsrcBuf << 30;
+  V[3] = W3;
+  return V;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1355,25 +1621,20 @@ InstrumentedKernelLoaderAndLauncher::findKernelIfPresent(
                     "'{0}' but has no amdhsa.kernels metadata entry for it",
                     KDName)));
   if ((*KernelMDOrErr)->Args) {
-    // Detect the patcher's extended-kernarg shape via arg0's metadata. The
-    // patcher only expands the layout when a payload uses
-    // \c IMPLICIT_ARG_BUFFER; when it does, it strips \c ByRef / \c align off
-    // the first explicit arg (see \c TargetModulePatcherPass.cpp:1918-1919),
-    // which \c AMDGPUAsmPrinter emits as a \c global_buffer record of size 8
-    // at offset 0. Anything else — a \c by_value ByRef struct (the HIP
-    // default wrapping) or a non-zero offset — means the patcher did not
-    // expand, and \c Packet.kernarg_address must be left pointing at the
-    // app's own kernarg buffer. \c overrideWithInstrumented uses this flag
-    // as the guard for whether to build an extended buffer at all.
+    // Detect the extended kernarg prefix via arg0's metadata. The patcher
+    // rewrites the instrumented kernel's first explicit arg into a
+    // \c byref([36 x i8]) \c align(8) parameter, which \c AMDGPUAsmPrinter
+    // emits as a \c by_value record of the prefix's size at offset 0.
+    // \c overrideWithInstrumented refuses to launch a kernel without it.
     bool FirstExplicit = true;
     for (const amdgpu::hsamd::Kernel::Arg::Metadata &Arg :
          *(*KernelMDOrErr)->Args) {
       if (Arg.ValKind < amdgpu::hsamd::ValueKind::HiddenArgKindBegin ||
           Arg.ValKind > amdgpu::hsamd::ValueKind::HiddenArgKindEnd) {
         if (FirstExplicit) {
-          Info.HasAppKernargPrefix =
-              Arg.ValKind == amdgpu::hsamd::ValueKind::GlobalBuffer &&
-              Arg.Offset == 0 && Arg.Size == sizeof(void *);
+          Info.HasExtendedKernargPrefix =
+              Arg.ValKind == amdgpu::hsamd::ValueKind::ByValue &&
+              Arg.Offset == 0 && Arg.Size == ExtendedKernargPrefix::Size;
           FirstExplicit = false;
         }
         continue;
@@ -1387,10 +1648,10 @@ InstrumentedKernelLoaderAndLauncher::findKernelIfPresent(
              << "[InstrumentedKernelLoaderAndLauncher]   found kernel "
              << llvm::formatv(
                     "{0}: KD at {1:x} on the device, {2} on the host, {3} "
-                    "hidden arg(s), app-kernarg-prefix={4}\n",
+                    "hidden arg(s), extended-kernarg-prefix={4}\n",
                     KernelName, Info.KDDeviceAddress,
                     static_cast<const void *>(Info.KDHostAddress),
-                    Info.HiddenArgs.size(), Info.HasAppKernargPrefix));
+                    Info.HiddenArgs.size(), Info.HasExtendedKernargPrefix));
   return Info;
 }
 

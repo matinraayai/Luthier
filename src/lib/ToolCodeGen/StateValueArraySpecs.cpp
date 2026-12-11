@@ -18,7 +18,6 @@
 /// Implements the state value array specs and its Prototype-level analysis.
 //===----------------------------------------------------------------------===//
 #include "luthier/ToolCodeGen/StateValueArraySpecs.h"
-#include "luthier/ToolCodeGen/AMDGPUPreloadValueMapping.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InitialEntryPointAnalysis.h"

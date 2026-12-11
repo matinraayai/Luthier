@@ -18,7 +18,6 @@
 //===----------------------------------------------------------------------===//
 #include "luthier/ToolCodeGen/InjectedPayloadSideEffectsAnalysis.h"
 #include "luthier/Intrinsic/IntrinsicProcessor.h"
-#include "luthier/ToolCodeGen/AMDGPUPreloadValueMapping.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorsAnalysis.h"
 #include <AMDGPUTargetMachine.h>
@@ -50,7 +49,7 @@ bool InjectedPayloadSideEffects::invalidate(
 
 InjectedPayloadSideEffectsAnalysis::Result
 InjectedPayloadSideEffectsAnalysis::run(llvm::Function &F,
-                                         llvm::FunctionAnalysisManager &FAM) {
+                                        llvm::FunctionAnalysisManager &FAM) {
   Result Out;
   if (!F.hasFnAttribute(InjectedPayloadAttribute))
     return Out;
@@ -109,23 +108,19 @@ InjectedPayloadSideEffectsAnalysis::run(llvm::Function &F,
   // the full implicit-arg set even when the entry MBB has zero live-ins
   // and no readSVA/readReg spelled the value out. The attribute set is
   // what the AMDGPU calling-convention lowering itself trusts.
-  for (auto SAValue =
-           static_cast<std::underlying_type_t<ScalarValueArgument>>(
-               SCALAR_VALUE_ARGUMENT_FIRST);
-       SAValue <= static_cast<std::underlying_type_t<ScalarValueArgument>>(
-                      SCALAR_VALUE_ARGUMENT_LAST);
-       ++SAValue) {
-    auto SA = static_cast<ScalarValueArgument>(SAValue);
-    llvm::StringRef NoAttr = amdgpuNoUsageAttrForSA(SA);
+  forEachScalarValueArgument([&](auto SAConstant) {
+    constexpr ScalarValueArgument SA =
+        std::decay_t<decltype(SAConstant)>::value;
+    llvm::StringRef NoAttr = ScalarValueArgumentInfo<SA>::NoAttrName;
     // No dedicated amdgpu-no-* attribute — conservatively assume the
     // payload uses this SV.
     if (NoAttr.empty()) {
       Out.SVAs.insert(SA);
-      continue;
+      return;
     }
     if (!F.hasFnAttribute(NoAttr))
       Out.SVAs.insert(SA);
-  }
+  });
 
   // Aggregate implicit arg related attributes
   if (!Out.SVAs.contains(IMPLICIT_ARG_BUFFER)) {
@@ -150,8 +145,9 @@ InjectedPayloadSideEffectsAnalysis::run(llvm::Function &F,
   return Out;
 }
 
-llvm::PreservedAnalyses InjectedPayloadSideEffectsPrinterPass::run(
-    llvm::Function &F, llvm::FunctionAnalysisManager &FAM) {
+llvm::PreservedAnalyses
+InjectedPayloadSideEffectsPrinterPass::run(llvm::Function &F,
+                                           llvm::FunctionAnalysisManager &FAM) {
   const auto &Result = FAM.getResult<InjectedPayloadSideEffectsAnalysis>(F);
   if (Result.reads_empty() && Result.writes_empty() && Result.svas_empty() &&
       Result.implicit_args_empty())
@@ -184,19 +180,20 @@ llvm::PreservedAnalyses InjectedPayloadSideEffectsPrinterPass::run(
         OS << "\n";
       };
 
-  auto printSVAs = [&](llvm::iterator_range<
-                       InjectedPayloadSideEffects::sva_iterator> SAs) {
-    llvm::SmallVector<ScalarValueArgument> Sorted(SAs.begin(), SAs.end());
-    llvm::sort(Sorted);
-    OS << "    SVAs:";
-    for (ScalarValueArgument SA : Sorted)
-      OS << " " << static_cast<unsigned>(SA);
-    OS << "\n";
-  };
+  auto printSVAs =
+      [&](llvm::iterator_range<InjectedPayloadSideEffects::sva_iterator> SAs) {
+        llvm::SmallVector<ScalarValueArgument> Sorted(SAs.begin(), SAs.end());
+        llvm::sort(Sorted);
+        OS << "    SVAs:";
+        for (ScalarValueArgument SA : Sorted)
+          OS << " " << static_cast<unsigned>(SA);
+        OS << "\n";
+      };
 
   auto printImplicitArgs =
       [&](llvm::iterator_range<
-          InjectedPayloadSideEffects::implicit_arg_iterator> Args) {
+          InjectedPayloadSideEffects::implicit_arg_iterator>
+              Args) {
         llvm::SmallVector<amdgpu::hsamd::ValueKind> Sorted(Args.begin(),
                                                            Args.end());
         llvm::sort(Sorted);

@@ -103,11 +103,24 @@ __attribute__((destructor)) __device__ void luthierTestDeviceFini() {
 }
 }
 
+/// Stand-in for the extended kernarg prefix every instrumented kernel takes as
+/// its single explicit argument: a 36-byte by-value record at offset 0 (see
+/// the extended kernarg buffer ABI in InstrumentedKernelLoaderAndLauncher.h).
+/// The loader refuses to dispatch a kernel without it. Its first 8 bytes are
+/// the app kernarg pointer, used here as the output address.
+struct __attribute__((packed, aligned(4))) LuthierTestExtendedKernargPrefix {
+  int *Out;
+  unsigned int Rest[7];
+};
+static_assert(sizeof(LuthierTestExtendedKernargPrefix) == 36,
+              "the extended kernarg prefix is 36 bytes");
+
 /// The one and only user-visible kernel in this relocatable — the loader
 /// requires exactly one, excluding the constructor/destructor kernels. It
 /// reads every global so nothing above is dead-stripped.
-extern "C" __global__ void luthierTestKernel(int *Out) {
-  *Out = AccumulatorA.Seed + AccumulatorA.Doubled + AccumulatorB.Seed +
+extern "C" __global__ void
+luthierTestKernel(LuthierTestExtendedKernargPrefix Prefix) {
+  *Prefix.Out = AccumulatorA.Seed + AccumulatorA.Doubled + AccumulatorB.Seed +
          AccumulatorB.Doubled + LuthierTestCtorRan + LuthierTestDtorRan +
          LuthierTestCtorSum + LuthierTestPrintfArg;
 }
