@@ -33,7 +33,6 @@
 #include "luthier/ToolCodeGen/PatchPCUsagesPass.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
-// #include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
@@ -912,12 +911,6 @@ static int compileModule(char **argv,
       PPM.addPass(luthier::PrototypeCallGraphPrinter(llvm::outs()));
       return true;
     }
-    // if (Name.trim() == "luthier-rebase-app-scratch-accesses") {
-    //   llvm::Error RebaseErr = llvm::Error::success();
-    //   PPM.addPass(luthier::RebaseAppScratchAccessesPass(RebaseErr));
-    //   LUTHIER_REPORT_FATAL_ON_ERROR(RebaseErr);
-    //   return true;
-    // }
     if (Name.trim() == "luthier-patch-pc-usages") {
       /// TODO: Replace the nullptr of the host callback
       llvm::Error PatcherErr = llvm::Error::success();

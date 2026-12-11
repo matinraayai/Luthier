@@ -33,7 +33,6 @@
 #include "luthier/ToolCodeGen/IntrinsicMIRLoweringPass.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
-// #include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
 #include "luthier/ToolCodeGen/SVAPhysVGPRPinPass.h"
 #include "luthier/ToolCodeGen/SVStorageAndLoadLocations.h"
 #include "luthier/ToolCodeGen/StateValueArraySpecs.h"
@@ -1480,10 +1479,10 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
   PPM.addPass(CodeDiscoveryPass());
 
   // Debug aid: dump the IP predicated CFG + predicated liveness for the
-  // freshly lifted target module, before RebaseAppScratchAccessesPass and
-  // PatchPCUsagesPass get a chance to rewrite any control flow. Pair this
-  // with -luthier-print-ip-cfg-and-liveness-after-isel to diff what the
-  // PC patcher does to the CFG.
+  // freshly lifted target module, before PatchPCUsagesPass get a chance to
+  // rewrite any control flow. Pair this with
+  // -luthier-print-ip-cfg-and-liveness-after-isel to diff what the PC patcher
+  // does to the CFG.
   if (PrintIPCFGAndLivenessAfterLifting) {
     PPM.addPass(IPPredCFGPrinter(llvm::outs()));
     PPM.addPass(IPPredicatedLivenessPrinter(llvm::outs()));
@@ -1496,19 +1495,6 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
 
   /// Add the instrumentation passes
   InstCallback(PPM, Level);
-
-  /// Displace every application access to the wavefront's private segment past
-  /// the region Luthier reserves for its own instrumentation stack. This has to
-  /// run here: the target module still holds nothing but application code (the
-  /// instrumentation module is not merged in until \c TargetModulePatcherPass
-  /// ), and the PC-usage patching below has to see the final instruction
-  /// layout.
-  // {
-  //   llvm::Error RebaseErr = llvm::Error::success();
-  //   PPM.addPass(RebaseAppScratchAccessesPass(RebaseErr));
-  //   if (RebaseErr)
-  //     return RebaseErr;
-  // }
 
   /// Run Patch-PC-Usages runs immediately after the tool's payloads are
   /// created
