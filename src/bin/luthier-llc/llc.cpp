@@ -916,12 +916,6 @@ static int compileModule(char **argv,
       PPM.addPass(luthier::PrototypeCallGraphPrinter(llvm::outs()));
       return true;
     }
-    // if (Name.trim() == "luthier-rebase-app-scratch-accesses") {
-    //   llvm::Error RebaseErr = llvm::Error::success();
-    //   PPM.addPass(luthier::RebaseAppScratchAccessesPass(RebaseErr));
-    //   LUTHIER_REPORT_FATAL_ON_ERROR(RebaseErr);
-    //   return true;
-    // }
     if (Name.trim() == "luthier-patch-pc-usages") {
       /// TODO: Replace the nullptr of the host callback
       llvm::Error PatcherErr = llvm::Error::success();
