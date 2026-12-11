@@ -53,43 +53,6 @@ foreach (_DEVICE_TARGET IN LISTS LuthierPatchPCUsagesPass_DEVICE_TARGETS)
     target_link_libraries(${_DEVICE_TARGET} PRIVATE LuthierAMDGPU)
 endforeach ()
 
-
-# NO_SPIRV: the payloads are written against AMDGCN builtins that have no SPIR-V
-# form --- __builtin_amdgcn_is_private for the flat aperture test,
-# __builtin_amdgcn_raw_buffer_load/store_* for the buffer path,
-# __builtin_amdgcn_wavefrontsize for the buffer soffset scale --- so the SPIR-V
-# slice cannot be produced for this bundle.
-#luthier_create_offload_bundle(LuthierRebaseAppScratchAccessesPass
-#        RebaseAppScratchAccessesPass.hip
-#        NO_SPIRV
-#        DEVICE_OBJECT_LIBRARIES LuthierRebaseAppScratchAccessesPass_DEVICE_TARGETS)
-#
-#target_include_directories(LuthierRebaseAppScratchAccessesPass
-#        PRIVATE
-#        ${LLVM_INCLUDE_DIRS}
-#        ${CMAKE_CURRENT_BINARY_DIR}
-#        ${hsa-runtime64_INCLUDE_DIRS}
-#        PUBLIC
-#        "$<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>"
-#        "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
-#        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
-#)
-#
-#target_compile_options(LuthierRebaseAppScratchAccessesPass
-#        PUBLIC ${LUTHIER_RTTI_FLAG})
-#
-#target_link_libraries(LuthierRebaseAppScratchAccessesPass PUBLIC LuthierAMDGPU)
-
-#foreach (_DEVICE_TARGET IN LISTS LuthierRebaseAppScratchAccessesPass_DEVICE_TARGETS)
-#    target_include_directories(${_DEVICE_TARGET}
-#            PRIVATE
-#            ${LLVM_INCLUDE_DIRS}
-#            "$<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>"
-#            "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
-#            "$<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include/luthier/AMDGPU>")
-#    target_link_libraries(${_DEVICE_TARGET} PRIVATE LuthierAMDGPU)
-#endforeach ()
-
 add_library(LuthierToolCodeGen OBJECT
         ToolDeviceCodeParser.cpp
         PseudoOpcodeAndRegMapper.cpp

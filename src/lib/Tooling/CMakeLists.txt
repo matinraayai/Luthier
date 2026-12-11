@@ -17,7 +17,6 @@ add_library(LuthierTooling STATIC
         $<TARGET_OBJECTS:LuthierPassPlugin>
         $<TARGET_OBJECTS:LuthierLinker>
         $<TARGET_OBJECTS:LuthierPatchPCUsagesPass>
-#        $<TARGET_OBJECTS:LuthierRebaseAppScratchAccessesPass>
 )
 
 target_compile_definitions(LuthierTooling PUBLIC AMD_INTERNAL_BUILD
