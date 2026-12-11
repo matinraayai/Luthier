@@ -664,7 +664,9 @@ runTrace(llvm::Module &TargetModule, llvm::FunctionAnalysisManager &TargetFAM,
         // source of argument constants.
         if (auto CallerIt = KnownCallers.find(&F);
             CallerIt != KnownCallers.end()) {
-          for (auto &[SiteCI, CallerF] : CallerIt->second) {
+          // Copy the caller list to avoid reading stale values
+          const llvm::SmallVector<CallerInfo> Sites = CallerIt->second;
+          for (const auto &[SiteCI, CallerF] : Sites) {
             ValConstMap SubstMap;
             ValConstMap SiteCache;
             for (unsigned Idx = 0;
