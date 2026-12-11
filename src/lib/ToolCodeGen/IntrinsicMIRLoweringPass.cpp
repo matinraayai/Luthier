@@ -749,6 +749,8 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     // The SVA was killed in the entry block; Its first write in this block
     // defines it
     bool SVADefined = LastSVARead == nullptr;
+    /// Whether the SVA was written in this block
+    bool SVAWritten = false;
     auto writeSVALane = [&](uint8_t Lane, llvm::Register V) {
       (void)llvm::BuildMI(MBB, Term, DL,
                           TII->get(llvm::AMDGPU::V_WRITELANE_B32), SVAVGPR)
@@ -757,6 +759,7 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
           .addReg(SVAVGPR, SVADefined ? llvm::RegState::NoFlags
                                       : llvm::RegState::Undef);
       SVADefined = true;
+      SVAWritten = true;
     };
 
     /// 9. All read/written registers must be copied back to their originating
@@ -821,7 +824,12 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       writeSVALane(Lane, V);
 
     /// 12. Mark the SVA load location an implicit use of all return
-    /// instructions.
+    /// instructions. The SVA is only a live-in of the entry block; If it was
+    /// not written in a non-entry return block, implicitly define it so that
+    /// its use by the return instruction is not undefined.
+    if (!SVAWritten && &MBB != &EntryMBB)
+      (void)llvm::BuildMI(MBB, Term, DL,
+                          TII->get(llvm::TargetOpcode::IMPLICIT_DEF), SVAVGPR);
     addImplicitUse(SVAVGPR);
   }
 
