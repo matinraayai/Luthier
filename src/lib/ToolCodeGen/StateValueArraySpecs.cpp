@@ -117,49 +117,48 @@ StateValueArraySpecsAnalysis::run(Prototype &IP,
         (AttributeCheck.operator()<SVArgs>(F), ...);
       }(SVArgSequence);
     }
-
-    llvm::ModuleAnalysisManager &IMAM =
-        IPAM.getResult<IModuleAnalysisManagerPrototypeProxy>(IP).getManager();
-    const llvm::TargetMachine &TM [[maybe_unused]] =
-        IMAM.getResult<llvm::MachineModuleAnalysis>(IModule)
-            .getMMI()
-            .getTarget();
-    const auto &ST [[maybe_unused]] =
-        TM.getSubtarget<llvm::GCNSubtarget>(*IModule.begin());
-
-    uint8_t NextLane = StateValueArraySpecs::StackBufferRsrcStoreLane + 4;
-
-    if (ST.hasFlatScratchEnabled() && !ST.hasArchitectedFlatScratch()) {
-      Out.ScratchSpillLane = NextLane;
-      NextLane += 2;
-      Out.ScratchStoreLane = NextLane;
-      NextLane += 2;
-    }
-
-    const unsigned WaveSize [[maybe_unused]] = ST.getWavefrontSize();
-
-    /// Assign per-SA lane bases in enum order.
-    auto AssignIfUsed = [&]<SVArgUnderlyingType SVArg>() {
-      constexpr auto CastedSVArg = static_cast<ScalarValueArgument>(SVArg);
-      if (!SAsUsed.contains(CastedSVArg))
-        return;
-      if (Out.ScalarArguments.contains(CastedSVArg))
-        return;
-      constexpr uint8_t NumLanes =
-          ScalarValueArgumentInfo<CastedSVArg>::NumLanes;
-      assert(NextLane + NumLanes <= WaveSize &&
-             "Exceeded the number of lanes in a WWM register");
-      Out.ScalarArguments.insert({CastedSVArg, NextLane});
-      NextLane += NumLanes;
-    };
-
-    [&]<SVArgUnderlyingType... SVArgs>(
-        std::integer_sequence<SVArgUnderlyingType, SVArgs...>) {
-      (AssignIfUsed.operator()<SVArgs>(), ...);
-    }(SVArgSequence);
-
-    return Out;
   }
+  llvm::ModuleAnalysisManager &IMAM =
+        IPAM.getResult<IModuleAnalysisManagerPrototypeProxy>(IP).getManager();
+  const llvm::TargetMachine &TM [[maybe_unused]] =
+      IMAM.getResult<llvm::MachineModuleAnalysis>(IModule)
+          .getMMI()
+          .getTarget();
+  const auto &ST [[maybe_unused]] =
+      TM.getSubtarget<llvm::GCNSubtarget>(*IModule.begin());
+
+  uint8_t NextLane = StateValueArraySpecs::StackBufferRsrcStoreLane + 4;
+
+  if (ST.hasFlatScratchEnabled() && !ST.hasArchitectedFlatScratch()) {
+    Out.ScratchSpillLane = NextLane;
+    NextLane += 2;
+    Out.ScratchStoreLane = NextLane;
+    NextLane += 2;
+  }
+
+  const unsigned WaveSize [[maybe_unused]] = ST.getWavefrontSize();
+
+  /// Assign per-SA lane bases in enum order.
+  auto AssignIfUsed = [&]<SVArgUnderlyingType SVArg>() {
+    constexpr auto CastedSVArg = static_cast<ScalarValueArgument>(SVArg);
+    if (!SAsUsed.contains(CastedSVArg))
+      return;
+    if (Out.ScalarArguments.contains(CastedSVArg))
+      return;
+    constexpr uint8_t NumLanes =
+        ScalarValueArgumentInfo<CastedSVArg>::NumLanes;
+    assert(NextLane + NumLanes <= WaveSize &&
+           "Exceeded the number of lanes in a WWM register");
+    Out.ScalarArguments.insert({CastedSVArg, NextLane});
+    NextLane += NumLanes;
+  };
+
+  [&]<SVArgUnderlyingType... SVArgs>(
+      std::integer_sequence<SVArgUnderlyingType, SVArgs...>) {
+        (AssignIfUsed.operator()<SVArgs>(), ...);
+      }(SVArgSequence);
+
+  return Out;
 }
 
 } // namespace luthier
