@@ -408,6 +408,8 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     if (!EntryMBB.isLiveIn(Ch))
       EntryMBB.addLiveIn(Ch);
     llvm::Register V = MRI.createVirtualRegister(RC);
+    (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
+                        TII->get(llvm::AMDGPU::IMPLICIT_DEF), Ch);
     (void)llvm::BuildMI(EntryMBB, EntryIt, DL, TII->get(llvm::AMDGPU::COPY), V)
         .addReg(Ch);
     addChannel(Ch, ChannelKind::PhysReg, V);
@@ -436,6 +438,9 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
         SVALoadClobberLocation = TwoAGPRStorage->TempAGPR;
         if (!EntryMBB.isLiveIn(SVALoadClobberLocation))
           EntryMBB.addLiveIn(SVALoadClobberLocation);
+        (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
+                            TII->get(llvm::AMDGPU::IMPLICIT_DEF),
+                            SVALoadClobberLocation);
         (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
                             TII->get(llvm::AMDGPU::COPY), V)
             .addReg(SVALoadClobberLocation);
