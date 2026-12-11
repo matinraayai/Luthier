@@ -101,6 +101,13 @@ struct ExtendedKernargABI {
   /// \c hidden_group_size_x (u16), immediately followed by
   /// \c hidden_group_size_y (u16) and \c hidden_group_size_z (u16).
   static constexpr unsigned HiddenGroupSizeXOffset = 12;
+  /// \c hidden_remainder_x (u16) is the upper half of the dword at
+  /// \c HiddenGroupSizeXOffset + 4 ; \c hidden_remainder_y (u16) is the lower
+  /// half of the dword at \c HiddenRemainderYOffset .
+  static constexpr unsigned HiddenRemainderXOffset = 18;
+  static constexpr unsigned HiddenRemainderYOffset = 20;
+  static_assert(HiddenRemainderXOffset == HiddenGroupSizeXOffset + 6,
+                "hidden_remainder_x follows hidden_group_size_z");
 };
 
 /// Access-injection tag + explicit-instantiation trick that lets us reach
@@ -807,185 +814,6 @@ llvm::Error emitCodeToStoreSGPRKernelArg(llvm::MachineInstr &InsertionPoint,
   return llvm::Error::success();
 }
 
-/// Walk the target MF's per-MBB storage intervals from
-/// \c SVStorageAndLoadLocations and emit
-/// \c currentSVS.emitCodeToSwitchSVS(MI, nextSVS) at every boundary. This
-/// makes the SVA actually migrate between storage schemes across the
-/// target's control flow — without this, the load plan exists but the
-/// runtime state never matches it.
-void emitSVSSwitchesForMF(llvm::MachineFunction &MF,
-                          const SVStorageAndLoadLocations &SVLocations,
-                          const StateValueArraySpecs &Specs,
-                          const llvm::SlotIndexes &SI) {
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]   emitSVSSwitchesForMF "
-                "MF='"
-             << MF.getName() << "' (" << MF.size() << " MBB(s))\n");
-  unsigned SwitchesEmitted = 0;
-  for (llvm::MachineBasicBlock &MBB : MF) {
-    llvm::ArrayRef<StateValueStorageSegment> Segments =
-        SVLocations.getStorageIntervals(MBB);
-    if (Segments.size() < 2)
-      continue;
-    LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                               << llvm::printMBBReference(MBB) << " has "
-                               << Segments.size() << " segments\n");
-    for (unsigned I = 0, E = Segments.size() - 1; I < E; ++I) {
-      const StateValueArrayStorage &Curr = Segments[I].getSVS();
-      const StateValueArrayStorage &Next = Segments[I + 1].getSVS();
-      if (Curr == Next)
-        continue;
-      ++SwitchesEmitted;
-      // Resolve the boundary slot index → MI inside MBB. The switch
-      // must be emitted before the MI at Segments[I+1].begin(); that's
-      // where the runtime location of the SVA changes. SlotIndexes maps
-      // a slot to its owning MI (or returns null at non-MI slots like
-      // block-end), so we use getInstructionFromIndex and fall back to
-      // walking forward to the next instruction within MBB.
-      llvm::SlotIndex Boundary = Segments[I + 1].begin();
-      llvm::MachineInstr *MI = SI.getInstructionFromIndex(Boundary);
-      llvm::MachineBasicBlock::iterator InsertPt;
-      if (MI && MI->getParent() == &MBB) {
-        InsertPt = MI->getIterator();
-      } else {
-        // No MI is directly anchored at this slot (e.g., the slot
-        // corresponds to a block boundary / deleted MI). Fall back to
-        // the first terminator so the switch still happens before any
-        // control-flow leaves MBB.
-        InsertPt = MBB.getFirstTerminator();
-        if (InsertPt == MBB.end())
-          InsertPt = MBB.end();
-      }
-      LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]       "
-                                    "emit SVS switch at segment boundary "
-                                 << I << " -> " << (I + 1) << "\n");
-      Curr.emitCodeToSwitchSVS(InsertPt, Next, Specs);
-    }
-  }
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]   emitted " << SwitchesEmitted
-             << " within-MBB SVS switch(es) for MF '" << MF.getName() << "'\n");
-
-  // Cross-MBB SVS join reconciliation. The analysis threads a single
-  // \c SVS in program-iteration order, so at CFG joins two predecessors
-  // may have different tail-SVSes reaching a common successor. Walk
-  // every MBB M, and for each predecessor P of M whose tail SVS != M's
-  // head SVS, emit \c TailSVS.emitCodeToSwitchSVS(<anchor>, HeadSVS)
-  // to migrate the SVA on the P → M edge. Anchor selection:
-  //   * If P has one successor (M), emit at P's terminator — the
-  //     switch runs on every P → M traversal because P has no other
-  //     successors to disturb.
-  //   * Else if M has one predecessor (P), emit at M's first MI —
-  //     safe because M is only entered via P.
-  //   * Else the edge is critical. Split it by creating a fresh MBB
-  //     \c Split under P: rewrite P's terminator to reference \c Split
-  //     instead of M (or append an explicit S_BRANCH if M was P's
-  //     fall-through), route \c Split to M via an unconditional
-  //     S_BRANCH, and emit the SVS switch inside \c Split before its
-  //     terminator. This preserves the branch's condition while
-  //     interposing the switch on that single edge only.
-  //
-  // Both loops snapshot their targets first because splitting mutates
-  // MBB/CFG state (MF's MBB list, M's predecessor list).
-  const auto &TII = *MF.getSubtarget().getInstrInfo();
-  llvm::SmallVector<llvm::MachineBasicBlock *, 32> MBBSnapshot;
-  for (llvm::MachineBasicBlock &MBB : MF)
-    MBBSnapshot.push_back(&MBB);
-  unsigned CrossMBBJoins = 0;
-  unsigned CriticalEdgeSplits = 0;
-  for (llvm::MachineBasicBlock *MBBPtr : MBBSnapshot) {
-    llvm::MachineBasicBlock &MBB = *MBBPtr;
-    auto Segs = SVLocations.getStorageIntervals(MBB);
-    if (Segs.empty())
-      continue;
-    const StateValueArrayStorage &HeadSVS = Segs.front().getSVS();
-    llvm::SmallVector<llvm::MachineBasicBlock *, 4> Preds(
-        MBB.predecessors().begin(), MBB.predecessors().end());
-    for (llvm::MachineBasicBlock *Pred : Preds) {
-      auto PredSegs = SVLocations.getStorageIntervals(*Pred);
-      if (PredSegs.empty())
-        continue;
-      const StateValueArrayStorage &TailSVS = PredSegs.back().getSVS();
-      if (TailSVS == HeadSVS)
-        continue;
-      if (Pred->succ_size() == 1) {
-        LLVM_DEBUG(luthier::dbgs()
-                   << "[TargetModulePatcherPass]     "
-                      "cross-MBB SVS reconcile at pred-terminator "
-                   << llvm::printMBBReference(*Pred) << " -> "
-                   << llvm::printMBBReference(MBB) << "\n");
-        TailSVS.emitCodeToSwitchSVS(Pred->getFirstTerminator(), HeadSVS, Specs);
-        ++CrossMBBJoins;
-      } else if (MBB.pred_size() == 1) {
-        LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                                      "cross-MBB SVS reconcile at succ-head "
-                                   << llvm::printMBBReference(*Pred) << " -> "
-                                   << llvm::printMBBReference(MBB) << "\n");
-        TailSVS.emitCodeToSwitchSVS(MBB.begin(), HeadSVS, Specs);
-        ++CrossMBBJoins;
-      } else {
-        // Critical edge: interpose a fresh MBB on the P → M edge.
-        auto *Split = MF.CreateMachineBasicBlock();
-        MF.insert(MF.end(), Split);
-        // Rewrite any explicit reference to M in P's terminators to
-        // Split. If M was P's fall-through (no explicit operand),
-        // append an unconditional S_BRANCH to Split so control flows
-        // into Split whenever P would have fallen through to M.
-        bool Rewrote = false;
-        for (auto &Term : Pred->terminators()) {
-          for (auto &MO : Term.operands()) {
-            if (MO.isMBB() && MO.getMBB() == &MBB) {
-              MO.setMBB(Split);
-              Rewrote = true;
-            }
-          }
-        }
-        if (!Rewrote) {
-          llvm::BuildMI(*Pred, Pred->end(), llvm::DebugLoc(),
-                        TII.get(llvm::AMDGPU::S_BRANCH))
-              .addMBB(Split);
-        }
-        Pred->replaceSuccessor(&MBB, Split);
-        Split->addSuccessor(&MBB);
-        // Seed Split's liveins with M's expected entry regs plus
-        // every storage register the source TailSVS and target
-        // HeadSVS touch — the switch code below reads from TailSVS's
-        // regs and writes to HeadSVS's regs, so both must be
-        // considered live at Split's entry.
-        for (const auto &LI : MBB.liveins())
-          Split->addLiveIn(LI.PhysReg, LI.LaneMask);
-        {
-          llvm::SmallVector<llvm::MCRegister, 4> SVSRegs;
-          TailSVS.getAllStorageRegisters(SVSRegs);
-          HeadSVS.getAllStorageRegisters(SVSRegs);
-          for (llvm::MCRegister R : SVSRegs)
-            if (!Split->isLiveIn(R))
-              Split->addLiveIn(R);
-        }
-        Split->sortUniqueLiveIns();
-        // Emit the SVS switch inside Split, then close with an
-        // unconditional branch to M.
-        TailSVS.emitCodeToSwitchSVS(Split->end(), HeadSVS, Specs);
-        llvm::BuildMI(*Split, Split->end(), llvm::DebugLoc(),
-                      TII.get(llvm::AMDGPU::S_BRANCH))
-            .addMBB(&MBB);
-        LLVM_DEBUG(luthier::dbgs()
-                   << "[TargetModulePatcherPass]     "
-                      "cross-MBB SVS reconcile via critical-edge split "
-                   << llvm::printMBBReference(*Pred) << " -> "
-                   << llvm::printMBBReference(*Split) << " -> "
-                   << llvm::printMBBReference(MBB) << "\n");
-        ++CrossMBBJoins;
-        ++CriticalEdgeSplits;
-      }
-    }
-  }
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass]   emitted " << CrossMBBJoins
-             << " cross-MBB SVS reconciliation(s) (" << CriticalEdgeSplits
-             << " via critical-edge split) for MF '" << MF.getName() << "'\n");
-}
-
 /// The partial-callgraph V0-courier handoff plan of a single target MF,
 /// captured before any patching runs.
 ///
@@ -1128,84 +956,6 @@ void capturePartialCallgraphSVSHandoffPlan(
                << " isIndirectBranch=" << TargetMI->isIndirectBranch()
                << " succs=" << MBB.succ_size() << ")\n");
   }
-}
-
-/// Emit the partial-callgraph V0-courier handoff of \p MF from the sites
-/// \p Plan recorded before patching began.
-///
-/// Callee side: \c pickOffSVA stores the SVA \c V0 arrived with into the
-/// entry-block SVS and restores \c V0's app value from the SVS's emergency
-/// slot. Caller side: \c handOffSVA spills \c V0's app value to the SVS's
-/// emergency slot and loads the SVA into \c V0, so the callee sees
-/// \c V0 == SVA.
-///
-/// Every call site gets a second, caller-side \c pickOffSVA on the far side
-/// of the call, which is the exact mirror of the callee's entry one: the
-/// callee hands the SVA back in \c V0 at its return and leaves \c V0's
-/// app value — its return value, by then — in the courier slot, so the
-/// caller has to run the same two steps to put both back where the
-/// application expects them. Without it \c V0 stays loaded with the SVA for
-/// the rest of the block and every later application read of \c V0 gets the
-/// state value array instead of its own value. The pick-off is also what
-/// re-seeds this block's SVS storage register, which the callee is free to
-/// have clobbered — it may run a different storage scheme entirely.
-void emitPartialCallgraphSVSHandoffWraps(
-    llvm::MachineFunction &MF, const PartialCallgraphSVSHandoffPlan &Plan,
-    const StateValueArraySpecs &Specs) {
-  LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]   "
-                                "emitPartialCallgraphSVSHandoffWraps MF='"
-                             << MF.getName() << "'\n");
-  const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
-  // The pickOff has to dominate everything that could touch V0, so it goes
-  // at the current front of the function rather than at whatever MI held
-  // that position when the plan was captured — emitSVSSwitchesForMF may
-  // have prepended switch code to the entry block since then.
-  if (Plan.PickOffSVS && !MF.empty() && !MF.front().empty()) {
-    LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                                  "pickOffSVA at entry of device fn '"
-                               << MF.getName() << "'\n");
-    Plan.PickOffSVS->pickOffSVA(MF.front().front(), Specs, ST);
-  }
-
-  const llvm::TargetInstrInfo &TII = *ST.getInstrInfo();
-  for (const auto &[TargetMI, BlockSVS, ReturnsHere] : Plan.HandOffs) {
-    LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]     "
-                                  "handOffSVA before call/indirect-branch in "
-                               << llvm::printMBBReference(*TargetMI->getParent())
-                               << "\n");
-    // Resolve the pick-off's anchor before the hand-off runs. Both go
-    // through createSCCSafeSequenceOfMIs, which splits the block at its
-    // insertion point; the MIs move between blocks but keep their order and
-    // their addresses, so a pointer taken here stays the right one.
-    llvm::MachineInstr *PickOffAt = nullptr;
-    if (ReturnsHere) {
-      llvm::MachineBasicBlock &MBB = *TargetMI->getParent();
-      auto AfterCall = std::next(TargetMI->getIterator());
-      // A call that ends its block has nothing to anchor on. Give it an
-      // S_NOP to sit before rather than reaching into the successor: the
-      // pick-off has to run on the return path only, and a successor block
-      // can be reached from elsewhere too.
-      PickOffAt = AfterCall != MBB.end()
-                      ? &*AfterCall
-                      : llvm::BuildMI(MBB, MBB.end(), llvm::DebugLoc(),
-                                      TII.get(llvm::AMDGPU::S_NOP))
-                            .addImm(0)
-                            .getInstr();
-    }
-    BlockSVS->handOffSVA(*TargetMI, Specs, ST);
-    if (PickOffAt) {
-      LLVM_DEBUG(luthier::dbgs()
-                 << "[TargetModulePatcherPass]     "
-                    "pickOffSVA after call in "
-                 << llvm::printMBBReference(*PickOffAt->getParent()) << "\n");
-      BlockSVS->pickOffSVA(*PickOffAt, Specs, ST);
-    }
-  }
-
-  LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass]   emitted "
-                             << Plan.HandOffs.size()
-                             << " partial-callgraph SVS "
-                             << "handOff(s) for MF '" << MF.getName() << "'\n");
 }
 
 /// Scratch registers scavenged at a patchpoint.
@@ -2348,6 +2098,8 @@ struct PrologueTempSGPRs {
   llvm::MCRegister OrigDispatchPtr;
   /// Per-wavefront instrumentation stack size.
   llvm::MCRegister PerWaveStackSize;
+  /// Implicit-arg dword holding \c hidden_remainder_y (low 16 bits).
+  llvm::MCRegister RemainderY;
   /// Scalar scratch registers.
   std::array<llvm::MCRegister, 6> T;
 };
@@ -2387,7 +2139,7 @@ llvm::Expected<PrologueTempSGPRs> pickPrologueTempSGPRs(
     Exclude(R);
   Exclude(FR.OrigPreloadEndSGPR);
 
-  constexpr unsigned NumTemps = 19;
+  constexpr unsigned NumTemps = 20;
   const unsigned Base = llvm::alignTo(FirstFree, 4);
   if (Base + NumTemps > NumSGPRs)
     return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
@@ -2408,8 +2160,9 @@ llvm::Expected<PrologueTempSGPRs> pickPrologueTempSGPRs(
   Out.AppKernarg = Tuple(8, llvm::AMDGPU::SGPR_64RegClass);
   Out.OrigDispatchPtr = Tuple(10, llvm::AMDGPU::SGPR_64RegClass);
   Out.PerWaveStackSize = S(12);
+  Out.RemainderY = S(13);
   for (unsigned I = 0; I < Out.T.size(); ++I)
-    Out.T[I] = S(13 + I);
+    Out.T[I] = S(14 + I);
   if (!Out.VSharp || !Out.BlockCount || !Out.GroupSize || !Out.AppKernarg ||
       !Out.OrigDispatchPtr)
     return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
@@ -2658,6 +2411,9 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   SLoad(llvm::AMDGPU::S_LOAD_DWORDX2_IMM, Tmp.GroupSize, ExtKernarg,
         ExtendedKernargABI::ImplicitArgsOffset +
             ExtendedKernargABI::HiddenGroupSizeXOffset);
+  SLoad(llvm::AMDGPU::S_LOAD_DWORD_IMM, Tmp.RemainderY, ExtKernarg,
+        ExtendedKernargABI::ImplicitArgsOffset +
+            ExtendedKernargABI::HiddenRemainderYOffset);
   (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
                       TII.get(llvm::AMDGPU::S_WAITCNT))
       .addImm(0);
@@ -2693,6 +2449,24 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
     const llvm::MCRegister BCY = Sub(Tmp.BlockCount, 1);
     const unsigned WaveSizeLog2 = ST.getWavefrontSizeLog2();
 
+    // hidden_block_count_{x,y} only count the full work-groups; a trailing
+    // partial work-group (hidden_remainder != 0) adds one more along that
+    // dimension. Round them up so every work-group gets a distinct
+    // flatBlockID below:
+    //   BCX += (hidden_remainder_x != 0), BCY += (hidden_remainder_y != 0)
+    SOP2(llvm::AMDGPU::S_LSHR_B32, T[0], GSZ, 16);
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                        TII.get(llvm::AMDGPU::S_CMP_LG_U32))
+        .addReg(T[0])
+        .addImm(0);
+    SOP2(llvm::AMDGPU::S_ADDC_U32, BCX, BCX, 0);
+    SOP2(llvm::AMDGPU::S_AND_B32, Tmp.RemainderY, Tmp.RemainderY, 0xffff);
+    (void)llvm::BuildMI(EntryMBB, EntryInstr, DL,
+                        TII.get(llvm::AMDGPU::S_CMP_LG_U32))
+        .addReg(Tmp.RemainderY)
+        .addImm(0);
+    SOP2(llvm::AMDGPU::S_ADDC_U32, BCY, BCY, 0);
+
     // T0 = blockDim.x, T1 = blockDim.y, GSZ = blockDim.z
     SOP2(llvm::AMDGPU::S_AND_B32, T[0], GSXY, 0xffff);
     SOP2(llvm::AMDGPU::S_LSHR_B32, T[1], GSXY, 16);
@@ -2713,7 +2487,8 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
     SOP2(llvm::AMDGPU::S_ADD_U32, T[2], T[2],
          (1u << WaveSizeLog2) - 1);
     SOP2(llvm::AMDGPU::S_LSHR_B32, T[2], T[2], WaveSizeLog2);
-    // T4 = flatBlockID = wg.x + wg.y * countX + wg.z * countX * countY
+    // T4 = flatBlockID = wg.x + wg.y * ceil(countX) + wg.z * ceil(countX) *
+    //      ceil(countY)
     llvm::Expected<llvm::MCRegister> WGX = NewReg(AMDPV::WORKGROUP_ID_X);
     LUTHIER_RETURN_ON_ERROR(WGX.takeError());
     llvm::Expected<llvm::MCRegister> WGY = NewReg(AMDPV::WORKGROUP_ID_Y);
@@ -3351,44 +3126,10 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
                                           HandoffPlans[&MF]);
   }
 
-  for (llvm::Function &F : TargetModule) {
-    if (F.isDeclaration())
-      continue;
-    llvm::MachineFunction &MF =
-        TargetFAM.getResult<llvm::MachineFunctionAnalysis>(F).getMF();
-    emitSVSSwitchesForMF(MF, SVLocations, SVASpecs,
-                         TargetMFAM.getResult<llvm::SlotIndexesAnalysis>(MF));
-  }
-
   /// Partial-callgraph SVS handoff. Wrap the last call in every MBB
   /// with the V0-courier protocol (BlockSVS.emitCodeToLoadSVA /
   /// emitCodeToStoreSVA around the call site into a
   /// VGPRStateValueArrayStorage(V0)), at the sites captured above.
-  LLVM_DEBUG(luthier::dbgs()
-             << "[TargetModulePatcherPass] === "
-                "Emit Partial-Callgraph SVS Handoff Wraps ===\n");
-  for (llvm::Function &F : TargetModule) {
-    if (F.isDeclaration())
-      continue;
-    llvm::MachineFunction &MF =
-        TargetFAM.getResult<llvm::MachineFunctionAnalysis>(F).getMF();
-    // \c handOffSVA / \c pickOffSVA emit through \c createSCCSafeSequenceOfMIs,
-    // which calls \c MachineBasicBlock::splitAt — that helper walks successor
-    // live-ins and asserts \c hasTracksLiveness(). By this point in the
-    // pipeline PEI has cleared \c TracksLiveness on every MF, so temporarily
-    // reinstate the property while the handoff wraps are emitted. The bits
-    // written here are already stale (post-RA), so no downstream pass reads
-    // them — this only silences the split-time assertion.
-    const bool HadTracksLiveness =
-        MF.getProperties().hasTracksLiveness();
-    if (!HadTracksLiveness)
-      MF.getProperties().set(
-          llvm::MachineFunctionProperties::Property::TracksLiveness);
-    emitPartialCallgraphSVSHandoffWraps(MF, HandoffPlans[&MF], SVASpecs);
-    if (!HadTracksLiveness)
-      MF.getProperties().reset(
-          llvm::MachineFunctionProperties::Property::TracksLiveness);
-  }
 
   // Emit the kernel prologue (extended kernarg ABI, instrumentation stack V#,
   // and kernarg spills into SVA lanes) at the initial-entry kernel's first instruction, when

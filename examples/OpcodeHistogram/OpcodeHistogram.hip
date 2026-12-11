@@ -160,7 +160,7 @@ OpcodeHistogramTool::countOpcodeHistogramVector(bool CountWaveFrontLevel,
 
 __attribute__((device, used)) void
 OpcodeHistogramTool::countOpcodeHistogramScalar(int OpcodeNumber) {
-  luthier::sAtomicAdd(&OpcodeHistogramTool::KernelHistogram[OpcodeNumber], 1UL);
+  atomicAdd(&OpcodeHistogramTool::KernelHistogram[OpcodeNumber], 1UL);
 }
 
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
