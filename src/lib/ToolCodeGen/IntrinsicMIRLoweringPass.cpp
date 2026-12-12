@@ -526,10 +526,24 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       Failed = true;
       return;
     }
-    for (uint8_t I = 0; I < Info::NumLanes; ++I)
+    if (Info::NumLanes == 1) {
       (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                          TII->get(llvm::AMDGPU::COPY), CCChannels[I])
-          .addReg(LaneVRegs[I]);
+                          TII->get(llvm::AMDGPU::COPY), CCChannels[0])
+          .addReg(LaneVRegs[0]);
+    } else {
+      const llvm::TargetRegisterClass *PairRC =
+          TRI->getMinimalPhysRegClass(CCReg);
+      llvm::Register Pair = MRI.createVirtualRegister(PairRC);
+      auto MIB = llvm::BuildMI(EntryMBB, EntryIt, DL,
+                                TII->get(llvm::AMDGPU::REG_SEQUENCE), Pair);
+      for (uint8_t I = 0; I < Info::NumLanes; ++I) {
+        unsigned SubIdx = TRI->getSubRegIndex(CCReg, CCChannels[I]);
+        (void)MIB.addReg(LaneVRegs[I]).addImm(SubIdx);
+      }
+      (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
+                          TII->get(llvm::AMDGPU::COPY), CCReg)
+          .addReg(Pair);
+    }
     removeLiveIn(CCReg);
   });
   if (Failed)
