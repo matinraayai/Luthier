@@ -25,7 +25,6 @@
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InjectedPayloadAndInstPointAnalysis.h"
 #include "luthier/ToolCodeGen/InjectedPayloadSideEffectsAnalysis.h"
-#include <MCTargetDesc/AMDGPUMCExpr.h>
 #include "luthier/ToolCodeGen/MIRConvenience.h"
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/SVStorageAndLoadLocations.h"
@@ -33,11 +32,18 @@
 #include "luthier/ToolCodeGen/StateValueArrayStorage.h"
 #include "luthier/ToolCodeGen/TargetModuleBranchRelaxation.h"
 #include "luthier/ToolCodeGen/TargetRegisterBudget.h"
+#include <MCTargetDesc/AMDGPUMCExpr.h>
+
+/// Shout-out @wsmoses
+#define private public
+#include <SIMachineFunctionInfo.h>
+#undef private
+
 #include <AMDGPU.h>
 #include <AMDGPUTargetMachine.h>
 #include <GCNSubtarget.h>
 #include <SIInstrInfo.h>
-#include <SIMachineFunctionInfo.h>
+#include <array>
 #include <llvm/CodeGen/LivePhysRegs.h>
 #include <llvm/CodeGen/MachineBasicBlock.h>
 #include <llvm/CodeGen/MachineFrameInfo.h>
@@ -64,7 +70,6 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
-#include <array>
 
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "luthier-target-module-patcher"
@@ -179,9 +184,8 @@ template struct PrivateAccessor<HasVarSizedObjectsTag,
 /// \c compute_pgm_rsrc2.USER_SGPR_COUNT reads 0, so the hardware preloads no
 /// user SGPRs at all and the kernel starts with a garbage kernarg pointer.
 struct MFAnalysisResultMFTag {
-  using MemberT =
-      std::unique_ptr<llvm::MachineFunction> llvm::MachineFunctionAnalysis::
-          Result::*;
+  using MemberT = std::unique_ptr<llvm::MachineFunction>
+      llvm::MachineFunctionAnalysis::Result::*;
   friend MemberT get(MFAnalysisResultMFTag);
 };
 template struct PrivateAccessor<MFAnalysisResultMFTag,
@@ -271,10 +275,8 @@ template struct PrivateAccessor<SIMFI_NumUserSGPRsTag,
 using FAM = llvm::FunctionAnalysisManager;
 using FAMResultConceptT =
     llvm::detail::AnalysisResultConcept<llvm::Function, FAM::Invalidator>;
-using FAMResultListT =
-    llvm::SmallVector<std::pair<llvm::AnalysisKey *,
-                                FAMResultConceptT::unique_ptr>,
-                      8>;
+using FAMResultListT = llvm::SmallVector<
+    std::pair<llvm::AnalysisKey *, FAMResultConceptT::unique_ptr>, 8>;
 using FAMResultListMapT = llvm::DenseMap<llvm::Function *, FAMResultListT>;
 using FAMResultMapT =
     llvm::DenseMap<std::pair<llvm::AnalysisKey *, llvm::Function *>,
@@ -450,7 +452,7 @@ static constexpr llvm::AMDGPUFunctionArgInfo::PreloadedValue
         llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_X,
         llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_Y,
         llvm::AMDGPUFunctionArgInfo::WORKITEM_ID_Z,
-    };
+};
 
 /// True if \p PV lives in the user-SGPR block (the SGPRs the HW
 /// preloads into \c s[0 .. NumUserSGPRs-1]).
@@ -590,6 +592,13 @@ static ForceEnableResult forceEnableRequestedUserSGPRPreloads(
   Info.*get(NumUsedUserSGPRsTag{}) = 0;
   SIMFI.*get(SIMFI_NumUserSGPRsTag{}) = 0;
   SIMFI.*get(NumSystemSGPRsTag{}) = 0;
+  SIMFI.WorkGroupIDX = false;
+  SIMFI.WorkGroupIDY = false;
+  SIMFI.WorkGroupIDZ = false;
+  SIMFI.PrivateSegmentWaveByteOffset = false;
+  SIMFI.WorkItemIDX = false;
+  SIMFI.WorkItemIDY = false;
+  SIMFI.WorkGroupIDZ = false;
 
   // 4. Strip amdgpu-no-* fn-attrs on \p KernelF for anything in the
   //    Union whose enablement is gated by such an attr. Metadata-only
@@ -680,15 +689,19 @@ static ForceEnableResult forceEnableRequestedUserSGPRPreloads(
     switch (PV) {
     case AMDPV::WORKGROUP_ID_X:
       (void)SIMFI.addWorkGroupIDX();
+      SIMFI.WorkGroupIDX = true;
       break;
     case AMDPV::WORKGROUP_ID_Y:
       (void)SIMFI.addWorkGroupIDY();
+      SIMFI.WorkGroupIDY = true;
       break;
     case AMDPV::WORKGROUP_ID_Z:
       (void)SIMFI.addWorkGroupIDZ();
+      SIMFI.WorkGroupIDZ = true;
       break;
     case AMDPV::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET:
       (void)SIMFI.addPrivateSegmentWaveByteOffset();
+      SIMFI.PrivateSegmentWaveByteOffset = true;
       break;
     default:
       break;
@@ -705,16 +718,19 @@ static ForceEnableResult forceEnableRequestedUserSGPRPreloads(
     case AMDPV::WORKITEM_ID_X:
       SIMFI.setWorkItemIDX(llvm::ArgDescriptor::createRegister(
           llvm::AMDGPU::VGPR0, HasPacked ? 0x3ffu : ~0u));
+      SIMFI.WorkItemIDX = true;
       break;
     case AMDPV::WORKITEM_ID_Y:
       SIMFI.setWorkItemIDY(llvm::ArgDescriptor::createRegister(
           HasPacked ? llvm::AMDGPU::VGPR0 : llvm::AMDGPU::VGPR1,
           HasPacked ? (0x3ffu << 10) : ~0u));
+      SIMFI.WorkItemIDY = true;
       break;
     case AMDPV::WORKITEM_ID_Z:
       SIMFI.setWorkItemIDZ(llvm::ArgDescriptor::createRegister(
           HasPacked ? llvm::AMDGPU::VGPR0 : llvm::AMDGPU::VGPR2,
           HasPacked ? (0x3ffu << 20) : ~0u));
+      SIMFI.WorkItemIDZ = true;
       break;
     default:
       break;
@@ -759,8 +775,8 @@ void disableKernargPreload(llvm::SIMachineFunctionInfo &MFI,
 /// the removed objects.
 void stripInstrumentationFrameObjects(llvm::MachineFunction &MF) {
   llvm::MachineFrameInfo &MFI = MF.getFrameInfo();
-  for (int FI = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd();
-       FI < E; ++FI)
+  for (int FI = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd(); FI < E;
+       ++FI)
     if (!MFI.isDeadObjectIndex(FI))
       MFI.RemoveStackObject(FI);
   MFI.setStackSize(0);
@@ -944,8 +960,8 @@ void capturePartialCallgraphSVSHandoffPlan(
     auto Segs = SVLoc.getStorageIntervals(MBB);
     assert(!Segs.empty() && "Empty SVStorage Segment");
 
-    Plan.HandOffs.push_back({TargetMI, &Segs.back().getSVS(),
-                             TargetMI->isCall()});
+    Plan.HandOffs.push_back(
+        {TargetMI, &Segs.back().getSVS(), TargetMI->isCall()});
     LLVM_DEBUG(luthier::dbgs()
                << "[TargetModulePatcherPass]     "
                   "handOffSVA planned before "
@@ -1084,10 +1100,11 @@ static bool isDeadAndTakeableAt(const llvm::MachineFunction &MF,
 /// registers above the application's launch budget stay eligible.
 ///
 /// Every scan walks its register class forward, lowest-numbered register
-/// first. Note that TableGen appends \c VCC to \c SGPR_64 ( \c SIRegisterInfo.td :
-/// <tt>def SGPR_64 : ... (add SGPR_64Regs, VCC)</tt> ), so VCC is the class's
-/// *last* member. Walking in reverse therefore offered VCC as the very first
-/// candidate, and since \c isReservedForApp only rejects registers
+/// first. Note that TableGen appends \c VCC to \c SGPR_64 ( \c
+/// SIRegisterInfo.td : <tt>def SGPR_64 : ... (add SGPR_64Regs, VCC)</tt> ), so
+/// VCC is the class's *last* member. Walking in reverse therefore offered VCC
+/// as the very first candidate, and since \c isReservedForApp only rejects
+/// registers
 /// \c MRI.isReserved already covers, a dead VCC was accepted — handing the
 /// site's \c S_SWAPPC_B64 a return-address/call-target pair that any VALU
 /// instruction in the callee implicitly overwrites. Forward order keeps VCC
@@ -1096,11 +1113,9 @@ static bool isDeadAndTakeableAt(const llvm::MachineFunction &MF,
 /// SVA-storage overlap is tested with \c TRI.regsOverlap , so a paired
 /// candidate whose halves alias an individually-claimed SGPR is rejected.
 /// \c SCCSave must additionally not overlap the picked \c Pair.
-static llvm::Expected<ScavengedPatchpointRegs>
-scavengeSGPRsAtSite(const llvm::MachineInstr &MI,
-                    const SVStorageAndLoadLocations &SVLocations,
-                    const IPPredicatedCFG &IPCFG,
-                    const IPPredicatedLiveness &IPLiveness) {
+static llvm::Expected<ScavengedPatchpointRegs> scavengeSGPRsAtSite(
+    const llvm::MachineInstr &MI, const SVStorageAndLoadLocations &SVLocations,
+    const IPPredicatedCFG &IPCFG, const IPPredicatedLiveness &IPLiveness) {
   const llvm::MachineFunction &MF = *MI.getMF();
   const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
   const auto &TRI = *ST.getRegisterInfo();
@@ -1215,8 +1230,7 @@ scavengeSGPRsAtSite(const llvm::MachineInstr &MI,
           "SCC save slot (disjoint from the SReg_64 pair {2} and any "
           "SVA-storage regs at the site), and none could be spilled to the "
           "state value array either.",
-          MF.getName(), MBB.getNumber(),
-          llvm::printReg(Out.Pair, &TRI)));
+          MF.getName(), MBB.getNumber(), llvm::printReg(Out.Pair, &TRI)));
   }
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]   scavenged "
@@ -1376,8 +1390,8 @@ emitSICallAtPatchpoint(llvm::MachineInstr &PatchpointMI,
   // (\c createTempSymbol under \c UseNamesOnTempLabels=false) get folded
   // away with no name, so the reloc points at \c "" and the linker
   // rejects the object.
-  llvm::MCSymbol *ContSym = MF.getContext().createNamedTempSymbol(
-      "luthier_call_ret");
+  llvm::MCSymbol *ContSym =
+      MF.getContext().createNamedTempSymbol("luthier_call_ret");
   CallMI->setPostInstrSymbol(MF, ContSym);
 
   // Hand the application's values back at the point control returns to.
@@ -1550,8 +1564,8 @@ static void emitPayloadEntrySGPRRestore(llvm::MachineFunction &PayloadMF,
   llvm::MachineBasicBlock &EntryMBB = PayloadMF.front();
   LLVM_DEBUG(luthier::dbgs()
              << "[TargetModulePatcherPass]   emitPayloadEntrySGPRRestore '"
-             << PayloadMF.getName() << "' pair="
-             << llvm::printReg(Regs.Pair, &TRI) << "\n");
+             << PayloadMF.getName()
+             << "' pair=" << llvm::printReg(Regs.Pair, &TRI) << "\n");
   Regs.SVS->emitLongJumpSGPRRestore(EntryMBB, EntryMBB.begin(),
                                     longJumpSpillList(Regs, TRI), Specs);
 }
@@ -1778,8 +1792,8 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
     else if (ParkSCCTrampSave)
       ToPark.push_back(SCCTrampSave);
     if (!ToPark.empty())
-      Regs.SVS->emitLongJumpSGPRSpill(*RetMI->getParent(),
-                                      RetMI->getIterator(), ToPark, Specs);
+      Regs.SVS->emitLongJumpSGPRSpill(*RetMI->getParent(), RetMI->getIterator(),
+                                      ToPark, Specs);
     auto &MBB = *RetMI->getParent();
     const llvm::DebugLoc DL;
 
@@ -1808,8 +1822,8 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
       // save above, which leaves $scc alone (V_WRITELANE_B32 does not touch
       // it, and the spilled/AGPR schemes wrap their sequence in
       // createSCCSafeSequenceOfMIs).
-      (void)llvm::BuildMI(MBB, RetMI, DL,
-                          TII->get(llvm::AMDGPU::S_CSELECT_B32), SCCTrampSave)
+      (void)llvm::BuildMI(MBB, RetMI, DL, TII->get(llvm::AMDGPU::S_CSELECT_B32),
+                          SCCTrampSave)
           .addImm(1)
           .addImm(0);
     }
@@ -1878,8 +1892,7 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
     // S_CSELECT_B32 save above. S_SETPC_B64_return does not read $scc,
     // so this becomes the live value the caller sees at ContSym.
     if (SCCTrampSave) {
-      (void)llvm::BuildMI(MBB, RetMI, DL,
-                          TII->get(llvm::AMDGPU::S_CMP_LG_U32))
+      (void)llvm::BuildMI(MBB, RetMI, DL, TII->get(llvm::AMDGPU::S_CMP_LG_U32))
           .addReg(SCCTrampSave)
           .addImm(0);
     }
@@ -1895,9 +1908,8 @@ llvm::Error rewritePayloadReturn(llvm::MachineFunction &PayloadMF,
     // register, the courier VGPR, and the SVA storage regs, all of which are
     // disjoint from the pair.
     if (ParkSCCTrampSave)
-      Regs.SVS->emitLongJumpSGPRRestore(*RetMI->getParent(),
-                                        RetMI->getIterator(), {SCCTrampSave},
-                                        Specs);
+      Regs.SVS->emitLongJumpSGPRRestore(
+          *RetMI->getParent(), RetMI->getIterator(), {SCCTrampSave}, Specs);
 
     llvm::MachineOperand &RAOp = RetMI->getOperand(0);
     RAOp.setReg(ScavengedPair);
@@ -1979,8 +1991,7 @@ computeInitialEntryKernelSVAInfo(const llvm::MachineFunction &KernelMF,
     for (std::underlying_type_t<ScalarValueArgument> I =
              SCALAR_VALUE_ARGUMENT_FIRST;
          I <= SCALAR_VALUE_ARGUMENT_LAST; ++I)
-      Info.RequestedKernelArguments.insert(
-          static_cast<ScalarValueArgument>(I));
+      Info.RequestedKernelArguments.insert(static_cast<ScalarValueArgument>(I));
     for (auto Attr : {amdgpu::hsamd::ValueKind::HiddenHostcallBuffer,
                       amdgpu::hsamd::ValueKind::HiddenHeapV1,
                       amdgpu::hsamd::ValueKind::HiddenMultiGridSyncArg,
@@ -2291,8 +2302,8 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
   };
   auto SOP2 = [&](unsigned Opc, llvm::MCRegister Dst, llvm::MCRegister Src0,
                   auto Src1) {
-    auto MIB = llvm::BuildMI(EntryMBB, EntryInstr, DL, TII.get(Opc), Dst)
-                   .addReg(Src0);
+    auto MIB =
+        llvm::BuildMI(EntryMBB, EntryInstr, DL, TII.get(Opc), Dst).addReg(Src0);
     if constexpr (std::is_same_v<decltype(Src1), llvm::MCRegister>)
       MIB.addReg(Src1);
     else
@@ -2311,7 +2322,8 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
         .addReg(Src);
   };
   auto Sub = [&](llvm::MCRegister R, unsigned Channel) {
-    return TRI.getSubReg(R, llvm::SIRegisterInfo::getSubRegFromChannel(Channel));
+    return TRI.getSubReg(R,
+                         llvm::SIRegisterInfo::getSubRegFromChannel(Channel));
   };
 
   // Snapshot every preloaded arg's physical position BEFORE the
@@ -2370,7 +2382,9 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
       OrigPreloadLength, /*AlwaysDisableKernargPreload=*/true);
   llvm::DenseMap<AMDPV::PreloadedValue, llvm::MCRegister> NewPosMap(
       FR.NewPositions.begin(), FR.NewPositions.end());
-  auto NewReg = [&](AMDPV::PreloadedValue PV) -> llvm::Expected<llvm::MCRegister> {
+
+  auto NewReg =
+      [&](AMDPV::PreloadedValue PV) -> llvm::Expected<llvm::MCRegister> {
     auto It = NewPosMap.find(PV);
     if (It == NewPosMap.end() || !It->second)
       return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
@@ -2484,8 +2498,7 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
     SOP2(llvm::AMDGPU::S_LSHR_B32, T[3], T[3], WaveSizeLog2);
     // T2 = wavesPerBlock = ceil(dimX * dimY * dimZ / waveSize)
     SOP2(llvm::AMDGPU::S_MUL_I32, T[2], T[2], GSZ);
-    SOP2(llvm::AMDGPU::S_ADD_U32, T[2], T[2],
-         (1u << WaveSizeLog2) - 1);
+    SOP2(llvm::AMDGPU::S_ADD_U32, T[2], T[2], (1u << WaveSizeLog2) - 1);
     SOP2(llvm::AMDGPU::S_LSHR_B32, T[2], T[2], WaveSizeLog2);
     // T4 = flatBlockID = wg.x + wg.y * ceil(countX) + wg.z * ceil(countX) *
     //      ceil(countY)
@@ -2509,8 +2522,7 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
     // V#.base += offset. The base is 48 bits wide (dword 0 and the low 16
     // bits of dword 1); the launcher's buffer never crosses 2^48, so the
     // carry never reaches the stride field.
-    SOP2(llvm::AMDGPU::S_ADD_U32, Sub(Tmp.VSharp, 0), Sub(Tmp.VSharp, 0),
-         T[4]);
+    SOP2(llvm::AMDGPU::S_ADD_U32, Sub(Tmp.VSharp, 0), Sub(Tmp.VSharp, 0), T[4]);
     SOP2(llvm::AMDGPU::S_ADDC_U32, Sub(Tmp.VSharp, 1), Sub(Tmp.VSharp, 1),
          T[5]);
     for (unsigned I = 0; I < 4; ++I)
@@ -2526,8 +2538,7 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
           "TargetModulePatcherPass: kernel '{0}' targets absolute flat "
           "scratch but the SVA has no flat scratch store lanes",
           KernelMF.getName()));
-    llvm::Expected<llvm::MCRegister> FSInit =
-        NewReg(AMDPV::FLAT_SCRATCH_INIT);
+    llvm::Expected<llvm::MCRegister> FSInit = NewReg(AMDPV::FLAT_SCRATCH_INIT);
     LUTHIER_RETURN_ON_ERROR(FSInit.takeError());
     llvm::Expected<llvm::MCRegister> PSWO =
         NewReg(AMDPV::PRIVATE_SEGMENT_WAVE_BYTE_OFFSET);
@@ -2601,9 +2612,9 @@ emitInitialEntryKernelSetup(llvm::MachineFunction &KernelMF,
         IsVGPR ? llvm::AMDGPU::V_MOV_B32_e32 : llvm::AMDGPU::S_MOV_B32;
     LLVM_DEBUG(luthier::dbgs()
                << "[TargetModulePatcherPass]     restore preload class "
-               << unsigned(Class) << ": " << llvm::printReg(Src, &TRI)
-               << " -> " << llvm::printReg(OldReg, &TRI) << " (" << NumChannels
-               << " x " << (IsVGPR ? "v32" : "s32") << ")\n");
+               << unsigned(Class) << ": " << llvm::printReg(Src, &TRI) << " -> "
+               << llvm::printReg(OldReg, &TRI) << " (" << NumChannels << " x "
+               << (IsVGPR ? "v32" : "s32") << ")\n");
     for (unsigned I = 0; I < NumChannels; ++I) {
       llvm::MCRegister OldSub = NumChannels == 1 ? OldReg : Sub(OldReg, I);
       llvm::MCRegister NewSub = NumChannels == 1 ? Src : Sub(Src, I);
@@ -3122,8 +3133,7 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
       continue;
     llvm::MachineFunction &MF =
         TargetFAM.getResult<llvm::MachineFunctionAnalysis>(F).getMF();
-    capturePartialCallgraphSVSHandoffPlan(MF, SVLocations,
-                                          HandoffPlans[&MF]);
+    capturePartialCallgraphSVSHandoffPlan(MF, SVLocations, HandoffPlans[&MF]);
   }
 
   /// Partial-callgraph SVS handoff. Wrap the last call in every MBB
@@ -3132,11 +3142,11 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   /// VGPRStateValueArrayStorage(V0)), at the sites captured above.
 
   // Emit the kernel prologue (extended kernarg ABI, instrumentation stack V#,
-  // and kernarg spills into SVA lanes) at the initial-entry kernel's first instruction, when
-  // there is one. \c InitialEntryKernelMF is null if the target module's
-  // initial entry point is a device function rather than a kernel — no
-  // kernel prologue is emitted in that case. Other target functions (the
-  // helpers cloned in later during Phase B.1) never need this setup
+  // and kernarg spills into SVA lanes) at the initial-entry kernel's first
+  // instruction, when there is one. \c InitialEntryKernelMF is null if the
+  // target module's initial entry point is a device function rather than a
+  // kernel — no kernel prologue is emitted in that case. Other target functions
+  // (the helpers cloned in later during Phase B.1) never need this setup
   // either, so the pass emits at most one prologue per invocation.
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] === Phase A.2: "
                                 "emitInitialEntryKernelSetup ===\n");
@@ -3273,8 +3283,7 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   // Each entry captures the SReg_64 pair the SI_CALL will use plus,
   // when $scc is live across the patchpoint, an extra SGPR_32 to spill
   // $scc into for the duration of the call-setup sequence.
-  llvm::MapVector<llvm::Function *, ScavengedPatchpointRegs>
-      ScavengedByPayload;
+  llvm::MapVector<llvm::Function *, ScavengedPatchpointRegs> ScavengedByPayload;
   for (const auto &[InjectedPayloadFunc, InsertionPointMI] :
        IPIP.payload_mi()) {
     auto ScavOrErr =
@@ -3315,8 +3324,7 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
         IPIP.getExternHandleFromInjectedPayload(*InjectedPayloadFunc);
     assert(ExternHandle && "every PATCHPOINT must have an associated payload");
     llvm::MCSymbol *ContSym = emitSICallAtPatchpoint(
-        *InsertionPointMI, *InjectedPayloadFunc, *ExternHandle, Regs,
-        SVASpecs);
+        *InsertionPointMI, *InjectedPayloadFunc, *ExternHandle, Regs, SVASpecs);
 
     // Move the payload MF from IFAM to TargetFAM (and the IR Function
     // from IModule to TargetModule). After this call, PayloadMF is
@@ -3411,7 +3419,6 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   }
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] run complete; "
                                 "target module is patched and verified\n");
-
 
   // Preserve the outer MAM proxy so the Prototype adaptor doesn't
   // wipe every cached module-level analysis for both modules on the way out

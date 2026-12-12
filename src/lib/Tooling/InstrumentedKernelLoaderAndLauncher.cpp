@@ -1859,11 +1859,10 @@ InstrumentedKernelLoaderAndLauncher::createAndRegisterHostcallBuffer(
   auto ListenerOrErr = getOrCreateHostcallListener();
   LUTHIER_RETURN_ON_ERROR(ListenerOrErr.takeError());
 
-  // These kernels are dispatched over a single work-item, so one wave can
-  // ever have a request outstanding. Sizing the buffer for the agent's peak
-  // occupancy the way HIP does would cost tens of megabytes for nothing.
+  // User kernels can have many waves in flight; size for 2048 to avoid
+  // hostcall deadlocks when every wave issues a printf.
   auto BufferOrErr = HostcallBufferAllocation::create(
-      CoreApi.getTable(), AmdExt.getTable(), Agent, /*NumWaves=*/1);
+      CoreApi.getTable(), AmdExt.getTable(), Agent, /*NumWaves=*/2048);
   LUTHIER_RETURN_ON_ERROR(BufferOrErr.takeError());
 
   (*ListenerOrErr)->addBuffer((*BufferOrErr)->getBuffer());
