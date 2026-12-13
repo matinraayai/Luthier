@@ -3,6 +3,7 @@ add_library(LuthierTooling STATIC
         HiddenArgBuffers.cpp
         HostcallHandler.cpp
         HsaMemoryAllocationAccessor.cpp
+        InstrumentationStack.cpp
         InstrumentedKernelLoaderAndLauncher.cpp
         LoadedCodeObjectCache.cpp
         $<TARGET_OBJECTS:LuthierObject>
