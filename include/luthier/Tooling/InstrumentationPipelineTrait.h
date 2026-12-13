@@ -70,7 +70,9 @@
 #include <llvm/Target/CGPassBuilderOption.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/AMDGPUTargetParser.h>
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace luthier {
@@ -124,17 +126,17 @@ class InstrumentationPipelineTrait {
   /// In[] layout (from patchRegMultiFallback):
   ///   In[0] = current callee-reg value (original device-function address)
   ///   In[1] = dispatch packet address
-  ///   In[2] = &EntryPointToTraceFunctionAddrMap on the device
+  ///   In[2] = &EntryPointToTraceFunctionAddrMapSegments on the device
   ///   In[3] = &EntryPointToTraceFunctionAddrMapSize on the device
-  ///   In[4] = &EntryPointToTraceFunctionAddrMapMaxSize on the device —
-  ///           unused (only read for logging).
   ///
+  /// The table is segmented and append-only (see
+  /// \c PatchPCUsagesPass::getMapSegment), and waves scan it without a lock.
   /// The newly-instrumented code object's \c
-  /// initEntryPointToTraceFunctionAddrMap ctor appends its own seed entry
-  /// to the runtime table (grow-if-needed) at load time — the callback
-  /// itself never writes the map. It only reads the (possibly-grown) map
-  /// back after the load and returns the \c FnHandleAddr the ctor
-  /// installed for \c CalleeAddr in \p Out[0] .
+  /// initEntryPointToTraceFunctionAddrMap ctor appends its own seed entry at
+  /// load time — the callback itself never writes the map. Waves that miss on
+  /// the same address concurrently each issue a hostcall, so the callback is
+  /// serialized and re-checks the table first: only the first miss
+  /// instruments and loads the callee; the rest are table hits.
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],
                                         const std::uint64_t In[7]) {
     Out[0] = 0;
@@ -142,8 +144,14 @@ class InstrumentationPipelineTrait {
 
     const uint64_t CalleeAddr = In[0];
     const uint64_t DispatchPacketAddr = In[1];
-    const uint64_t MapPtrLocation = In[2];
+    const uint64_t MapSegmentsLocation = In[2];
     const uint64_t MapSizeLocation = In[3];
+
+    // Serialize misses: concurrent hostcalls for the same callee must not
+    // instrument and load it twice, and the table's single-writer guarantee
+    // relies on device-function loads (whose ctors append) never overlapping.
+    static std::mutex CallbackMutex;
+    std::lock_guard<std::mutex> CallbackLock(CallbackMutex);
 
     if (DispatchPacketAddr == 0 || CalleeAddr == 0) {
       luthier::errs() << "[InstrCountTool] patchPCUsagesHostCallback: null "
@@ -155,7 +163,7 @@ class InstrumentationPipelineTrait {
         reinterpret_cast<const hsa_kernel_dispatch_packet_t *>(
             DispatchPacketAddr);
     // What the wave is actually running: by the time this callback fires,
-    // overrideWithInstrumented has already rewritten kernel_object, so the
+    // launchInstrumented has already rewritten kernel_object, so the
     // packet names the *instrumented* KD. Normalized to the application's KD
     // below — see getOriginalKernelDescriptor.
     const auto *DispatchedKD =
@@ -190,33 +198,51 @@ class InstrumentationPipelineTrait {
                 HostBuf, reinterpret_cast<void *>(DevAddr), Bytes);
           };
 
-          // Walk the on-device resolver table for \c TraceAddr == \c CalleeAddr
-          // and return the matching \c FnHandleAddr . The runtime table is the
-          // single source of truth for the caller/callee mapping — no
-          // host-side loader cache to consult. Returns \c true iff we found
-          // the entry and wrote its handle into \c Out[0] .
-          auto TryResolveFromDevice = [&]() -> bool {
-            uint64_t MapPtr = 0;
+          // Read the published entries of the segmented on-device resolver
+          // table into \p Entries . Returns \c false on a read failure.
+          using EntryT = PatchPCUsagesPass::EntryPointTraceFunctionEntry;
+          auto ReadDeviceTable =
+              [&](llvm::SmallVectorImpl<EntryT> &Entries) -> bool {
             uint32_t Size = 0;
-            if (DevRead(MapPtrLocation, &MapPtr, sizeof(MapPtr)) !=
-                    HSA_STATUS_SUCCESS ||
-                DevRead(MapSizeLocation, &Size, sizeof(Size)) !=
-                    HSA_STATUS_SUCCESS) {
+            if (DevRead(MapSizeLocation, &Size, sizeof(Size)) !=
+                HSA_STATUS_SUCCESS) {
               luthier::errs() << "[InstrCountTool] callback: failed to read "
-                                 "on-device map metadata\n";
+                                 "on-device map size\n";
               return false;
             }
-            const uint64_t EntryStride =
-                sizeof(PatchPCUsagesPass::EntryPointTraceFunctionEntry);
-            PatchPCUsagesPass::EntryPointTraceFunctionEntry Entry{};
-            for (uint32_t I = 0; I < Size; ++I) {
-              if (DevRead(MapPtr + I * EntryStride, &Entry, EntryStride) !=
-                  HSA_STATUS_SUCCESS) {
+            Entries.resize(Size);
+            for (uint32_t I = 0; I < Size;) {
+              const unsigned Seg = PatchPCUsagesPass::getMapSegment(I);
+              const uint32_t Start = PatchPCUsagesPass::getMapSegmentStart(Seg);
+              const uint32_t End = std::min<uint32_t>(
+                  Size, Start + PatchPCUsagesPass::getMapSegmentCapacity(Seg));
+              uint64_t SegPtr = 0;
+              if (DevRead(MapSegmentsLocation + Seg * sizeof(uint64_t), &SegPtr,
+                          sizeof(SegPtr)) != HSA_STATUS_SUCCESS ||
+                  SegPtr == 0 ||
+                  DevRead(SegPtr + (I - Start) * sizeof(EntryT), &Entries[I],
+                          (End - I) * sizeof(EntryT)) != HSA_STATUS_SUCCESS) {
                 luthier::errs() << "[InstrCountTool] callback: failed to read "
-                                   "on-device map entry "
-                                << I << "\n";
+                                   "on-device map segment "
+                                << Seg << "\n";
                 return false;
               }
+              I = End;
+            }
+            return true;
+          };
+
+          // Walk the on-device resolver table for \c TraceAddr == \c CalleeAddr
+          // and return the matching \c FnHandleAddr . The runtime table is the
+          // single source of truth for the caller/callee mapping. Returns
+          // \c true iff we found the entry and wrote its handle into
+          // \c Out[0] .
+          llvm::SmallVector<EntryT, 32> TableEntries;
+          auto TryResolveFromDevice = [&]() -> bool {
+            TableEntries.clear();
+            if (!ReadDeviceTable(TableEntries))
+              return false;
+            for (const EntryT &Entry : TableEntries) {
               if (Entry.TraceAddr == CalleeAddr) {
                 Out[0] = Entry.FnHandleAddr;
                 return true;
@@ -225,12 +251,9 @@ class InstrumentationPipelineTrait {
             return false;
           };
 
-          // Fast path: another wave brought this callee up under the same lock
-          // hold, so its (CalleeAddr → FnHandleAddr) entry is already in the
-          // table. This can happen when concurrent misses converge — the
-          // device-side loop already runs before the host call, but that
-          // walked the pre-append table; re-checking here after re-acquiring
-          // the (still-held) lock catches the race.
+          // Fast path: an earlier (serialized) callback already brought this
+          // callee up — concurrent waves that missed on the same address each
+          // issue a hostcall — so its entry is already in the table.
           if (TryResolveFromDevice()) {
             luthier::errs() << "[InstrCountTool] callback: table hit for 0x"
                             << llvm::utohexstr(CalleeAddr) << " -> 0x"
@@ -238,16 +261,8 @@ class InstrumentationPipelineTrait {
             return;
           }
 
-          /// The table globals are __managed__, so the host can read them
-          /// directly.
-          /// TODO: Fix the reads above as well.
-          const auto *MapPtr = *reinterpret_cast<
-              const PatchPCUsagesPass::EntryPointTraceFunctionEntry *const *>(
-              MapPtrLocation);
-          const auto MapSize =
-              *reinterpret_cast<const std::uint32_t *>(MapSizeLocation);
-          llvm::ArrayRef<PatchPCUsagesPass::EntryPointTraceFunctionEntry>
-              PreviouslyDiscovered(MapPtr, MapSize);
+          // \c TableEntries holds the table as of the re-check above.
+          llvm::ArrayRef<EntryT> PreviouslyDiscovered(TableEntries);
 
           // Run the instrumentation pipeline over the device function starting
           // at CalleeAddr. Same TargetMachine / segment context as the
@@ -285,9 +300,9 @@ class InstrumentationPipelineTrait {
           // object's
           // \c initEntryPointToTraceFunctionAddrMap ctor, which appends its
           // (CalleeAddr → \c FnHandleAddr ) seed entry to the existing runtime
-          // table under the caller's already-held map lock — that publish is
-          // the entire point of loading here; the loader itself no longer
-          // hands back an entry-point address.
+          // table — that publish is the entire point of loading here; the
+          // loader itself no longer hands back an entry-point address. This
+          // callback is serialized, so the ctor is the table's only writer.
           if (auto E = T.loadInstrumentedDeviceFunction(std::move(ObjBuf),
                                                         EnclosingKD, 0)) {
             luthier::errs() << "[InstrCountTool] callback: load failed for 0x"
@@ -297,9 +312,7 @@ class InstrumentationPipelineTrait {
           }
 
           // The device table now carries the ctor-installed mapping. Read it
-          // back (the ctor may have reallocated the base pointer during a
-          // grow step, so \c MapPtr we sampled before the load — had we —
-          // could have been stale). Do the lookup fresh.
+          // back and do the lookup fresh.
           if (!TryResolveFromDevice()) {
             luthier::errs()
                 << "[InstrCountTool] callback: no map entry for 0x"

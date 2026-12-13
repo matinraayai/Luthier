@@ -116,6 +116,10 @@ struct KernelArgumentIntrinsicTool
   } Opts;
 
   std::recursive_mutex Mutex;
+
+  /// Instrumentation stack reused across every instrumented launch; created
+  /// on the first one, once HSA is up.
+  std::unique_ptr<luthier::InstrumentationStack> InstrStack;
   uint32_t NumKernelLaunched = 0;
 
   void onPackets(const hsa_queue_t &Queue, uint64_t PacketIdx,
@@ -195,61 +199,60 @@ void KernelArgumentIntrinsicTool::onPackets(
     const bool ActiveRegion = NumKernelLaunched >= Opts.KernelBeginInterval &&
                               NumKernelLaunched < Opts.KernelEndInterval;
 
-    bool MustDestroySignalAfterLaunch = false;
-    if (DispatchPacket->completion_signal.handle == 0) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
-              0, 0, nullptr, 0, &DispatchPacket->completion_signal),
-          "Failed to create a signal for the dispatch packet."));
-      MustDestroySignalAfterLaunch = true;
-    }
-    const hsa_signal_value_t SignalValue =
-        Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
-            DispatchPacket->completion_signal);
-
-    luthier::ExtendedKernargBuffer KernargBuf;
     if (ActiveRegion) {
       luthier::outs() << "Kernel is being instrumented.\n";
       const auto *KD =
           reinterpret_cast<const llvm::amdhsa::kernel_descriptor_t *>(
               DispatchPacket->kernel_object);
-      auto FirstTry =
-          this->overrideWithInstrumented(*DispatchPacket, Queue, 0);
-      if (!FirstTry) {
-        llvm::consumeError(FirstTry.takeError());
+      if (!this->isInstrumented(KD, 0)) {
         std::unique_ptr<llvm::MemoryBuffer> ObjBuf;
         LUTHIER_REPORT_FATAL_ON_ERROR(
             this->runInstrumentationPipelineForDispatch(*KD).moveInto(ObjBuf));
         LUTHIER_REPORT_FATAL_ON_ERROR(
             this->loadInstrumented(std::move(ObjBuf), KD, 0).takeError());
-        auto Retry =
-            this->overrideWithInstrumented(*DispatchPacket, Queue, 0);
-        LUTHIER_REPORT_FATAL_ON_ERROR(Retry.takeError());
-        KernargBuf = std::move(*Retry);
-      } else {
-        KernargBuf = std::move(*FirstTry);
       }
       BlockCount = {0, 0, 0};
-    }
+      if (!InstrStack) {
+        llvm::Error StackErr = llvm::Error::success();
+        InstrStack = std::make_unique<luthier::InstrumentationStack>(
+            *::CoreApiSnapshot, *::AmdExtSnapshot, StackErr);
+        LUTHIER_REPORT_FATAL_ON_ERROR(std::move(StackErr));
+      }
+      LUTHIER_REPORT_FATAL_ON_ERROR(this->launchInstrumented(
+          *DispatchPacket, Queue, PacketWriter, *InstrStack,
+          [](hsa_signal_t) { return llvm::Error::success(); }));
+    } else {
+      bool MustDestroySignalAfterLaunch = false;
+      if (DispatchPacket->completion_signal.handle == 0) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
+            AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
+                0, 0, nullptr, 0, &DispatchPacket->completion_signal),
+            "Failed to create a signal for the dispatch packet."));
+        MustDestroySignalAfterLaunch = true;
+      }
+      const hsa_signal_value_t SignalValue =
+          Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
+              DispatchPacket->completion_signal);
 
-    constexpr auto Timeout =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::seconds{300})
-            .count();
-    PacketWriter(DispatchPacket, 1);
-    const hsa_signal_value_t Current =
-        Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
-            DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
-            SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
-    if (Current >= SignalValue)
-      llvm::report_fatal_error(
-          llvm::formatv("Wait timeout for signal {0:x}",
-                        DispatchPacket->completion_signal.handle));
-    if (MustDestroySignalAfterLaunch) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
-              DispatchPacket->completion_signal),
-          "Failed to destroy the dispatch packet's completion signal."));
+      constexpr auto Timeout =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::seconds{300})
+              .count();
+      PacketWriter(DispatchPacket, 1);
+      const hsa_signal_value_t Current =
+          Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
+              DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
+              SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
+      if (Current >= SignalValue)
+        llvm::report_fatal_error(
+            llvm::formatv("Wait timeout for signal {0:x}",
+                          DispatchPacket->completion_signal.handle));
+      if (MustDestroySignalAfterLaunch) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
+            Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
+                DispatchPacket->completion_signal),
+            "Failed to destroy the dispatch packet's completion signal."));
+      }
     }
     if (ActiveRegion) {
       luthier::outs() << llvm::formatv(
