@@ -1,4 +1,4 @@
-//===-- InjectedPayloadPreserveLiveRegsPass.h ------------------*- C++ -*-===//
+//===-- InjectedPayloadPreserveLiveRegsPass.h -------------------*- C++ -*-===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,43 +14,100 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file InjectedPayloadPreserveLiveRegsPass.h
-/// Prototype-level transform: for each injected-payload function,
-/// snapshot the physical registers that are live at the AppMI insertion point
-/// and not already participating in the payload's declared read/write set, so
-/// the payload restores them on exit and the target application's state is
-/// preserved across the payload's execution.
+/// Per-injected-payload preservation of the application registers that are
+/// live at the payload's instrumentation point but that the payload neither
+/// reads nor writes, so the payload restores them on exit and the target
+/// application's state survives the payload's execution.
+///
+/// This used to be a Prototype-level pass that ran after
+/// \c IntrinsicMIRLoweringPass and spliced its own entry block in front of
+/// each payload. It is now driven by \c IntrinsicMIRLoweringPass for one
+/// payload at a time, inside the entry block that pass creates, so that the
+/// preservation copies and the intrinsic lowering's own physical-register
+/// copies all read the application's registers in the payload's true entry
+/// block.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOL_CODE_GEN_INJECTED_PAYLOAD_PRESERVE_LIVE_REGS_PASS_H
 #define LUTHIER_TOOL_CODE_GEN_INJECTED_PAYLOAD_PRESERVE_LIVE_REGS_PASS_H
-#include "luthier/ToolCodeGen/Prototype.h"
-#include <llvm/IR/PassManager.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/CodeGen/MachineBasicBlock.h>
+#include <llvm/CodeGen/Register.h>
+#include <llvm/MC/MCRegister.h>
+
+namespace llvm {
+class LivePhysRegs;
+class MachineFunction;
+class MachineInstr;
+} // namespace llvm
 
 namespace luthier {
 
-/// \brief Prototype-level pass: emits preservation copies in every
-/// injected-payload function for the physical registers that are live at the
-/// instrumentation point but neither read nor written by the payload.
-///
-/// For each payload \c F with insertion point \c AppMI:
-///   - \c Preserve = (Active(F-pre) U Inactive(F-pre)) \ (F.Reads U F.Writes)
-///   - For each \c R in \c Preserve:
-///     - In F's entry MBB: \c %vreg_R = COPY \c $R, mark \c $R as live-in.
-///     - In every return MBB of F: \c $R = COPY \c %vreg_R before the
-///       terminator; add \c implicit-use \c $R on the terminator so RA
-///       treats it as live-out.
-///
-/// Depends on \c IPPredicatedLivenessAnalysis (for both the Active and
-/// Inactive lane partitions — the payload must preserve any reg live on
-/// either partition) and \c InjectedPayloadSideEffectsAnalysis (for
-/// Reads/Writes).
-class InjectedPayloadPreserveLiveRegsPass
-    : public llvm::RequiredPassInfoMixin<InjectedPayloadPreserveLiveRegsPass> {
-public:
-  InjectedPayloadPreserveLiveRegsPass() = default;
+class InjectedPayloadSideEffects;
 
-  llvm::PreservedAnalyses run(Prototype &IP,
-                              PrototypeAnalysisManager &IPAM);
+/// Computes the application registers the injected payload \p PayloadMF must
+/// preserve: the registers in \p LiveAtPatchPoint (the registers live out of
+/// the payload's \p PatchPoint , on either lane partition), minus the
+/// registers the payload reads or writes according to \p SideEffects , minus
+/// \p Excluded (registers whose app value the caller already carries across
+/// the payload itself), minus registers the payload cannot write, the
+/// frame-owned registers \c InjectedPayloadPEIPass preserves, and the
+/// architectural registers that are never preserved (\c EXEC ,
+/// \c XNACK_MASK , architected flat scratch). Registers are coalesced into
+/// the widest super-registers of at most 64 bits whose units are all
+/// preserved.
+llvm::SmallVector<llvm::MCPhysReg, 16> computeInjectedPayloadPreservedRegs(
+    const llvm::MachineFunction &PayloadMF,
+    const llvm::MachineInstr &PatchPoint,
+    const llvm::LivePhysRegs &LiveAtPatchPoint,
+    const InjectedPayloadSideEffects &SideEffects,
+    llvm::ArrayRef<llvm::MCRegister> Excluded);
+
+/// The virtual registers the application's values of the preserved registers
+/// of one injected payload are saved into.
+struct InjectedPayloadPreservedRegs {
+  struct Reg {
+    llvm::MCPhysReg PhysReg;
+    /// Holds the lanes live under \c EXEC at the save/restore points.
+    llvm::Register ActiveSaveVReg;
+    /// Holds the complement; only valid when \c IsWholeWave .
+    llvm::Register InactiveSaveVReg;
+    /// Vector register of a single-lane payload, saved and restored for the
+    /// whole wave with an \c EXEC flip pair around the complement copy.
+    bool IsWholeWave;
+  };
+  llvm::SmallVector<Reg, 16> Regs;
+  bool AnyWholeWave{false};
 };
+
+/// Saves the application's values of \p Preserve into virtual registers
+/// before \p InsertPt in \p EntryMBB , the payload's entry block, marking
+/// them live-ins of it. The \c EXEC mask in effect at \p InsertPt must be the
+/// same as the one in effect where \c emitInjectedPayloadPreserveRestores
+/// later puts the restores. \c $scc is not saved: it must be the very last
+/// register copied in the entry block, see
+/// \c emitInjectedPayloadPreserveSCCSave .
+InjectedPayloadPreservedRegs emitInjectedPayloadPreserveSaves(
+    llvm::MachineFunction &PayloadMF, llvm::MachineBasicBlock &EntryMBB,
+    llvm::MachineBasicBlock::iterator InsertPt,
+    llvm::ArrayRef<llvm::MCPhysReg> Preserve);
+
+/// Saves the application's value of \c $scc , if it is one of the preserved
+/// registers, before \p InsertPt in \p EntryMBB . Must be emitted after every
+/// other copy in the entry block.
+void emitInjectedPayloadPreserveSCCSave(
+    llvm::MachineFunction &PayloadMF, llvm::MachineBasicBlock &EntryMBB,
+    llvm::MachineBasicBlock::iterator InsertPt,
+    const InjectedPayloadPreservedRegs &Saved);
+
+/// Restores the registers saved by \c emitInjectedPayloadPreserveSaves before
+/// \p InsertPt in the return block \p MBB , and adds an implicit use of each
+/// of them to the block's first terminator so they are live out of the
+/// payload.
+void emitInjectedPayloadPreserveRestores(
+    llvm::MachineFunction &PayloadMF, llvm::MachineBasicBlock &MBB,
+    llvm::MachineBasicBlock::iterator InsertPt,
+    const InjectedPayloadPreservedRegs &Saved);
 
 } // namespace luthier
 
