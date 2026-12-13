@@ -654,8 +654,8 @@ Error AMDGPUCodeGenPassBuilder::buildPipeline(PrototypePassManager &PPM) {
 
   // Debug aid: dump the inter-procedural predicated CFG and the predicated
   // liveness sets as they stand immediately after ISEL on the
-  // instrumentation module, i.e. before IntrinsicMIRLoweringPass and before
-  // InjectedPayloadPreserveLiveRegsPass consumes the liveness result.
+  // instrumentation module, i.e. before IntrinsicMIRLoweringPass consumes the
+  // liveness result.
   if (PrintIPCFGAndLivenessAfterISEL) {
     PPM.addPass(IPPredCFGPrinter(llvm::outs()));
     PPM.addPass(IPPredicatedLivenessPrinter(llvm::outs()));
@@ -666,12 +666,11 @@ Error AMDGPUCodeGenPassBuilder::buildPipeline(PrototypePassManager &PPM) {
   // Intrinsic lowering runs at the Prototype level because it may inspect
   // both the target and instrumentation modules together and cross-reference
   // MachineFunctions.
+  //
+  // It also preserves, per injected payload, the application registers live
+  // at the payload's instrumentation point that the payload does not access
+  // (see InjectedPayloadPreserveLiveRegsPass.h).
   PPM.addPass(IntrinsicMIRLoweringPass());
-
-  PPM.addPass(llvm::RequireAnalysisPass<IPPredicatedLivenessAnalysis, Prototype,
-                                        PrototypeAnalysisManager>());
-  /// TODO: Add other required analysis here
-  PPM.addPass(InjectedPayloadPreserveLiveRegsPass());
 
   // Stage 3 runs SVAPhysVGPRPinPass and InjectedPayloadPEIPass, which are
   // MachineFunction passes and so can only read Prototype-level analyses out of

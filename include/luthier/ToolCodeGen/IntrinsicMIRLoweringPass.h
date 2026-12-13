@@ -40,6 +40,8 @@ class MachineInstr;
 
 namespace luthier {
 
+class InjectedPayloadSideEffects;
+
 class StateValueArraySpecs;
 
 class InjectedPayloadAndInstPoint;
@@ -69,7 +71,8 @@ private:
       const StateValueArraySpecs &SVASpecs,
       const llvm::MachineInstr &PatchPoint,
       const InstPointSVALoadPlan &LoadPlan,
-      const llvm::LivePhysRegs *LiveAtPatchPoint);
+      const llvm::LivePhysRegs *LiveAtPatchPoint,
+      const InjectedPayloadSideEffects &SideEffects);
 
 public:
   IntrinsicMIRLoweringPass() = default;
