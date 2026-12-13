@@ -72,8 +72,6 @@ MACHINE_FUNCTION_PASS("luthier-sva-phys-vgpr-pin", SVAPhysVGPRPinPass())
 #endif
 PROTOTYPE_PASS("luthier-code-discovery", CodeDiscoveryPass())
 PROTOTYPE_PASS("luthier-intrinsic-mir-lowering", IntrinsicMIRLoweringPass())
-PROTOTYPE_PASS("luthier-injected-payload-preserve-live-regs",
-               InjectedPayloadPreserveLiveRegsPass())
 PROTOTYPE_PASS("luthier-target-module-patcher", TargetModulePatcherPass())
 PROTOTYPE_PASS("luthier-print-ip-pred-cfg", IPPredCFGPrinter(llvm::outs()))
 PROTOTYPE_PASS("luthier-print-ip-predicated-liveness",

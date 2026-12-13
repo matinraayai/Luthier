@@ -27,6 +27,8 @@
 #include "luthier/ToolCodeGen/IPPredicatedCFG.h"
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InjectedPayloadAndInstPointAnalysis.h"
+#include "luthier/ToolCodeGen/InjectedPayloadPreserveLiveRegsPass.h"
+#include "luthier/ToolCodeGen/InjectedPayloadSideEffectsAnalysis.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorsAnalysis.h"
 #include "luthier/ToolCodeGen/MIRConvenience.h"
 #include "luthier/ToolCodeGen/PredicatedMachineBasicBlock.h"
@@ -186,7 +188,8 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     const IntrinsicsProcessorsAnalysis::Result &IntrinsicsProcessors,
     const StateValueArraySpecs &SVASpecs, const llvm::MachineInstr &PatchPoint,
     const InstPointSVALoadPlan &LoadPlan,
-    const llvm::LivePhysRegs *LiveAtPatchPoint) {
+    const llvm::LivePhysRegs *LiveAtPatchPoint,
+    const InjectedPayloadSideEffects &SideEffects) {
   llvm::Function &F = MF.getFunction();
   llvm::LLVMContext &Ctx = F.getContext();
   const auto &ST = MF.getSubtarget<llvm::GCNSubtarget>();
@@ -250,12 +253,43 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     CI.Updater->Initialize(EntryValue);
   };
 
-  /// 1. Add SVA to the live-ins of the entry MBB, and take an instruction
-  /// iterator to the beginning of the MBB.
-  llvm::MachineBasicBlock &EntryMBB = MF.front();
+  /// 1. Splice a fresh entry MBB in front of the payload body, and make it
+  /// the payload's new entry point. Everything that reads the application's
+  /// registers — the EXEC copy, the preservation of live registers the payload
+  /// does not access, the copies of the registers it does access, and the SVA
+  /// reads — is emitted into it, before its branch to the old entry block.
+  ///
+  /// The new block has no predecessors, so its live-in list alone defines the
+  /// application's value of every register read in it, and none of those
+  /// reads needs a dummy def to dominate it. Reading the app's registers in
+  /// any later block instead (e.g. because some other code got spliced in
+  /// front of these copies) leaves them with no reaching def, which the
+  /// machine verifier rejects as "Using an undefined physical register";
+  /// papering over that with an \c IMPLICIT_DEF of the physical register
+  /// makes the copy read an undefined value, so the backend is free to drop
+  /// it and the payload then reads whatever the virtual register's eventual
+  /// physical register happens to hold.
+  ///
+  /// The new block is also unconditional: a single-block payload gives the
+  /// AMDGPU backend's SCC-related optimizations a separate block to work with.
+  llvm::MachineBasicBlock &Body = MF.front();
+  llvm::MachineBasicBlock *NewEntry =
+      MF.CreateMachineBasicBlock(Body.getBasicBlock());
+  MF.insert(Body.getIterator(), NewEntry);
+  for (const auto &LI : Body.liveins())
+    NewEntry->addLiveIn(LI.PhysReg, LI.LaneMask);
+  NewEntry->addSuccessor(&Body);
+  (void)llvm::BuildMI(*NewEntry, NewEntry->end(), DL,
+                      TII->get(llvm::AMDGPU::S_BRANCH))
+      .addMBB(&Body);
+
+  llvm::MachineBasicBlock &EntryMBB = *NewEntry;
   if (!EntryMBB.isLiveIn(SVAVGPR))
     EntryMBB.addLiveIn(SVAVGPR);
-  const llvm::MachineBasicBlock::iterator EntryIt = EntryMBB.begin();
+  /// Insert before the new entry's branch, so instructions land in program
+  /// order ahead of it.
+  const llvm::MachineBasicBlock::iterator EntryIt =
+      EntryMBB.getFirstTerminator();
 
   /// Last instruction reading the SVA in the entry block; Kills the SVA
   llvm::MachineInstr *LastSVARead = nullptr;
@@ -274,10 +308,25 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     return V;
   };
 
+  /// Physical registers whose application value is read in the entry block
+  /// (preserved registers, accessed registers, the SVA load clobber location).
+  /// They stay live-ins of the entry block even when the entry block then
+  /// overwrites them, e.g. with a calling-convention argument of the payload.
+  llvm::SmallVector<llvm::MCRegister, 32> AppReadRegs;
+
+  /// Drops \p Reg from the entry block's live-ins once the entry block
+  /// defines it, unless the app's value of an overlapping register is read
+  /// there first.
   auto removeLiveIn = [&](llvm::MCRegister Reg) {
-    for (llvm::MCRegister R : TRI->sub_and_superregs_inclusive(Reg))
-      if (EntryMBB.isLiveIn(R))
-        EntryMBB.removeLiveIn(R);
+    for (llvm::MCRegister R : TRI->sub_and_superregs_inclusive(Reg)) {
+      if (!EntryMBB.isLiveIn(R))
+        continue;
+      if (llvm::any_of(AppReadRegs, [&](llvm::MCRegister Read) {
+            return TRI->regsOverlap(Read, R);
+          }))
+        continue;
+      EntryMBB.removeLiveIn(R);
+    }
   };
 
   /// 2. Before the MBB entry iterator, copy the EXEC mask into the
@@ -291,6 +340,9 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       IsWave32 ? llvm::AMDGPU::EXEC_LO : llvm::AMDGPU::EXEC;
   if (!EntryMBB.isLiveIn(ExecReg))
     EntryMBB.addLiveIn(ExecReg);
+  // The old entry block executes under the EXEC set up here.
+  if (!Body.isLiveIn(ExecReg))
+    Body.addLiveIn(ExecReg);
   {
     llvm::Register ExecVReg = MRI.createVirtualRegister(
         IsWave32 ? &llvm::AMDGPU::SReg_32_XM0_XEXECRegClass
@@ -408,13 +460,40 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     if (!EntryMBB.isLiveIn(Ch))
       EntryMBB.addLiveIn(Ch);
     llvm::Register V = MRI.createVirtualRegister(RC);
-    (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                        TII->get(llvm::AMDGPU::IMPLICIT_DEF), Ch);
+    AppReadRegs.push_back(Ch);
     (void)llvm::BuildMI(EntryMBB, EntryIt, DL, TII->get(llvm::AMDGPU::COPY), V)
         .addReg(Ch);
     addChannel(Ch, ChannelKind::PhysReg, V);
     return true;
   };
+
+
+  /// 2.5. Preserve the registers live at the patch point that the payload
+  /// does not access. Their application values are copied into virtual
+  /// registers here, right after the EXEC mask has been set up, and copied
+  /// back in every return block before the EXEC mask is restored, so the
+  /// saves and restores run under the same mask. Registers the payload
+  /// accesses are carried by the channels set up below instead, as are the
+  /// frame registers' SVA lanes and the SVA load VGPR.
+  InjectedPayloadPreservedRegs PreservedRegs;
+  if (LiveAtPatchPoint) {
+    llvm::SmallVector<llvm::MCRegister, 32> NotPreserved(
+        AccessedChannels.begin(), AccessedChannels.end());
+    for (const FrameLane &FL : FrameLanes)
+      NotPreserved.push_back(FL.Ch);
+    NotPreserved.push_back(SVAVGPR);
+    if (AccessedChannels.contains(SVAVGPR) && LoadPlan.LoadDestClobbersAppVGPR)
+      if (const auto *TwoAGPRStorage = llvm::dyn_cast<TwoAGPRValueStorage>(
+              &LoadPlan.StateValueStorageLocation))
+        NotPreserved.push_back(TwoAGPRStorage->TempAGPR);
+    llvm::SmallVector<llvm::MCPhysReg, 16> Preserve =
+        computeInjectedPayloadPreservedRegs(MF, PatchPoint, *LiveAtPatchPoint,
+                                            SideEffects, NotPreserved);
+    PreservedRegs =
+        emitInjectedPayloadPreserveSaves(MF, EntryMBB, EntryIt, Preserve);
+    for (const auto &P : PreservedRegs.Regs)
+      AppReadRegs.push_back(P.PhysReg);
+  }
 
   /// Where the SVA load mechanism spills the app's value of the SVA load VGPR
   llvm::MCRegister SVALoadClobberLocation{};
@@ -438,9 +517,7 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
         SVALoadClobberLocation = TwoAGPRStorage->TempAGPR;
         if (!EntryMBB.isLiveIn(SVALoadClobberLocation))
           EntryMBB.addLiveIn(SVALoadClobberLocation);
-        (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                            TII->get(llvm::AMDGPU::IMPLICIT_DEF),
-                            SVALoadClobberLocation);
+        AppReadRegs.push_back(SVALoadClobberLocation);
         (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
                             TII->get(llvm::AMDGPU::COPY), V)
             .addReg(SVALoadClobberLocation);
@@ -466,10 +543,6 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       continue;
     addChannel(FL.Ch, ChannelKind::FrameLane, readSVALane(FL.Lane), FL.Lane);
   }
-
-  if (AccessedChannels.contains(llvm::AMDGPU::SCC) &&
-      !seedPhysRegChannel(llvm::AMDGPU::SCC))
-    return true;
 
   /// 4. Before the entry MBB iterator, for every SVA arg present in the SVA's
   /// specification:
@@ -531,8 +604,14 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
                           TII->get(llvm::AMDGPU::COPY), CCChannels[0])
           .addReg(LaneVRegs[0]);
     } else {
+      // Build the pair in a plain allocatable SGPR class rather than the
+      // calling-convention register's minimal class (e.g. CCR_SGPR_64, only
+      // s[0:1]..s[28:29]): its lanes stay live until they are written back to
+      // the SVA in every return block, and must not be confined to a handful
+      // of registers the application's restored values can fully occupy.
       const llvm::TargetRegisterClass *PairRC =
-          TRI->getMinimalPhysRegClass(CCReg);
+          llvm::SIRegisterInfo::getSGPRClassForBitWidth(
+              TRI->getRegSizeInBits(CCReg, MRI));
       llvm::Register Pair = MRI.createVirtualRegister(PairRC);
       auto MIB = llvm::BuildMI(EntryMBB, EntryIt, DL,
                                 TII->get(llvm::AMDGPU::REG_SEQUENCE), Pair);
@@ -605,6 +684,14 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       removeLiveIn(WorkItemIDReg);
     }
   }
+
+  /// SCC is the very last register copied in the entry block, whether it is
+  /// preserved or accessed by the payload, so the register allocator has a
+  /// free SGPR for its copy.
+  emitInjectedPayloadPreserveSCCSave(MF, EntryMBB, EntryIt, PreservedRegs);
+  if (AccessedChannels.contains(llvm::AMDGPU::SCC) &&
+      !seedPhysRegChannel(llvm::AMDGPU::SCC))
+    return true;
 
   // Kill the SVA
   if (LastSVARead)
@@ -781,19 +868,23 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       SVAWritten = true;
     };
 
-    /// 9. All read/written registers must be copied back to their originating
-    /// physical destination. SCC's preservation order must be kept in mind;
-    /// Frame lanes clobbers must be copied to SVA lanes (must be defined on
-    /// first def); SV load location clobber must be copied back to its
-    /// clobber location. Note that the ALL physical registers must also have
-    /// an implicit use by the return instruction.
-    // SCC is restored before every other register, mirroring the entry block
-    if (Channels.contains(llvm::AMDGPU::SCC)) {
-      (void)llvm::BuildMI(MBB, Term, DL, TII->get(llvm::AMDGPU::COPY),
-                          llvm::AMDGPU::SCC)
-          .addReg(valueAtEnd(llvm::AMDGPU::SCC));
-      addImplicitUse(llvm::AMDGPU::SCC);
-    }
+    /// 8.5. Write the SVA back first: the frame registers' lanes and every SVA
+    /// lane read in the entry block. This has to precede the restores below,
+    /// which make the application's registers live physical registers up to
+    /// the return; the SVA values written here would otherwise have to find
+    /// registers among what the application's restored values leave free.
+    for (const auto &[Ch, CI] : Channels)
+      if (CI.Kind == ChannelKind::FrameLane)
+        writeSVALane(CI.Lane, valueAtEnd(Ch));
+    for (const auto &[Lane, V] : SVALaneVRegs)
+      writeSVALane(Lane, V);
+
+    /// 9. Restore the preserved registers, while EXEC still holds the mask
+    /// they were saved under; Then copy all read/written registers back to
+    /// their originating physical destination, and the SV load location
+    /// clobber back to its clobber location. ALL physical registers must also
+    /// have an implicit use by the return instruction.
+    emitInjectedPayloadPreserveRestores(MF, MBB, Term, PreservedRegs);
     for (const auto &[Ch, CI] : Channels) {
       switch (CI.Kind) {
       case ChannelKind::PhysReg:
@@ -810,12 +901,17 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
         addImplicitUse(SVALoadClobberLocation);
         break;
       case ChannelKind::FrameLane:
-        writeSVALane(CI.Lane, valueAtEnd(Ch));
-        break;
       case ChannelKind::Exec:
       case ChannelKind::DeadSVALoadDest:
         break;
       }
+    }
+    // SCC is the last channel restored, mirroring the entry block
+    if (Channels.contains(llvm::AMDGPU::SCC)) {
+      (void)llvm::BuildMI(MBB, Term, DL, TII->get(llvm::AMDGPU::COPY),
+                          llvm::AMDGPU::SCC)
+          .addReg(valueAtEnd(llvm::AMDGPU::SCC));
+      addImplicitUse(llvm::AMDGPU::SCC);
     }
 
     /// 10. Copy the EXEC mask's virtual register value back to the EXEC mask
@@ -836,11 +932,6 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
           .addReg(ExecVReg);
     }
     addImplicitUse(ExecReg);
-
-    /// 11. Copy all the SVA virtual registers back to the SVA's appropriate
-    /// lanes.
-    for (const auto &[Lane, V] : SVALaneVRegs)
-      writeSVALane(Lane, V);
 
     /// 12. Mark the SVA load location an implicit use of all return
     /// instructions. The SVA is only a live-in of the entry block; If it was
@@ -868,6 +959,8 @@ IntrinsicMIRLoweringPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   const IPPredicatedCFG &IPCFG = IPAM.getResult<IPPredCFGAnalysis>(IP).getVecCFG();
 
   bool Changed = false;
+  /// Payloads given a new entry block
+  llvm::SmallVector<llvm::MachineFunction *, 16> CFGChangedPayloads;
 
   llvm::Module &IModule = IP.getInstrumentationModule();
   llvm::LLVMContext &Ctx = IModule.getContext();
@@ -919,9 +1012,15 @@ IntrinsicMIRLoweringPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
       llvm::LivePhysRegs LiveAtPatchPoint;
       const bool HasLiveness = computeLiveOutAtPatchPoint(
           *PatchPoint, IPCFG, IPLiveness, LiveAtPatchPoint);
-      Changed |= processInjectedPayload(
-          *MF, IntrinsicsProcessors, SVASpecs, *PatchPoint, *LoadPlan,
-          HasLiveness ? &LiveAtPatchPoint : nullptr);
+      const InjectedPayloadSideEffects &SideEffects =
+          IModuleFAM.getResult<InjectedPayloadSideEffectsAnalysis>(F);
+      if (processInjectedPayload(*MF, IntrinsicsProcessors, SVASpecs,
+                                 *PatchPoint, *LoadPlan,
+                                 HasLiveness ? &LiveAtPatchPoint : nullptr,
+                                 SideEffects)) {
+        Changed = true;
+        CFGChangedPayloads.push_back(MF);
+      }
     } else {
       Changed |= lowerIntrinsics(*MF, IntrinsicsProcessors);
     }
@@ -929,6 +1028,33 @@ IntrinsicMIRLoweringPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
 
   if (!Changed)
     return llvm::PreservedAnalyses::all();
+
+  // Drop the cached MachineFunction analyses of every payload given a new
+  // entry block.
+  //
+  // The splice adds a MachineBasicBlock, which invalidates every analysis
+  // keyed on block numbers — \c MachineDominatorTree ,
+  // \c MachinePostDominatorTree , \c MachineLoopInfo and friends. Their
+  // \c DomTreeNodes vectors are sized \c getMaxNumber(MF)+1 at build time,
+  // so the new block's index lands one past the end; \c SILowerControlFlowPass
+  // takes both trees from the cache unchecked and segfaults on it.
+  //
+  // This has to be done by hand: the
+  // \c IModuleMachineFunctionAnalysisManagerPrototypeProxy is registered but
+  // never requested, so withholding it from the returned
+  // \c PreservedAnalyses clears nothing, and the instrumentation module's
+  // \c llvm::MachineFunctionAnalysisManagerModuleProxy is deliberately
+  // re-preserved by \c runModulePass because its hook clears the whole
+  // manager. Clearing per-MF entries does not endanger the MachineFunctions
+  // themselves, which the instrumentation module's FunctionAnalysisManager
+  // owns.
+  if (!CFGChangedPayloads.empty()) {
+    llvm::MachineFunctionAnalysisManager &IModuleMFAM =
+        IMAM.getResult<llvm::MachineFunctionAnalysisManagerModuleProxy>(IModule)
+            .getManager();
+    for (llvm::MachineFunction *MF : CFGChangedPayloads)
+      IModuleMFAM.invalidate(*MF, llvm::PreservedAnalyses::none());
+  }
 
   // Preserve the outer MAM proxy so the Prototype adaptor doesn't
   // wipe every cached module-level analysis for both modules on the way out —
