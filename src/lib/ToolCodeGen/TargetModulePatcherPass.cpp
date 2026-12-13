@@ -40,6 +40,7 @@
 #undef private
 
 #include <AMDGPU.h>
+#include <AMDGPUResourceUsageAnalysis.h>
 #include <AMDGPUTargetMachine.h>
 #include <GCNSubtarget.h>
 #include <SIInstrInfo.h>
@@ -3417,6 +3418,29 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
     Ctx.emitError(llvm::toString(LUTHIER_MAKE_GENERIC_ERROR(Detail)));
     return llvm::PreservedAnalyses::none();
   }
+
+  /// Force the resource usage analysis to add all trace device functions
+  /// as callees by the kernel entry point so the final GPR count of the
+  /// kernel is correctly calculated.
+  if (InitialEntryKernelMF) {
+    auto &KernelRI = TargetMFAM.getResult<llvm::AMDGPUResourceUsageAnalysis>(
+        *InitialEntryKernelMF);
+    const llvm::Function &KernelF = InitialEntryKernelMF->getFunction();
+    for (llvm::Function &F : TargetModule) {
+      if (F.isDeclaration() || &F == &KernelF ||
+          llvm::AMDGPU::isEntryFunctionCC(F.getCallingConv()) ||
+          !getFunctionEntryPoint(F).has_value())
+        continue;
+      if (llvm::is_contained(KernelRI.Callees, &F))
+        continue;
+      LLVM_DEBUG(luthier::dbgs()
+                 << "[TargetModulePatcherPass]   adding region function '"
+                 << F.getName() << "' as a resource-usage callee of '"
+                 << KernelF.getName() << "'\n");
+      KernelRI.Callees.push_back(&F);
+    }
+  }
+
   LLVM_DEBUG(luthier::dbgs() << "[TargetModulePatcherPass] run complete; "
                                 "target module is patched and verified\n");
 
@@ -3437,6 +3461,7 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   PA.preserve<IModuleAnalysisManagerPrototypeProxy>();
   PA.preserve<IModuleFunctionAnalysisManagerPrototypeProxy>();
   PA.preserve<IModuleMachineFunctionAnalysisManagerPrototypeProxy>();
+  PA.preserve<llvm::AMDGPUResourceUsageAnalysis>();
   return PA;
 }
 
