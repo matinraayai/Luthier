@@ -73,27 +73,117 @@
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "luthier-patch-pc-usages"
 
+
 //===----------------------------------------------------------------------===//
 // Device side
 //===----------------------------------------------------------------------===//
 
 
-/// Runtime resolver table the \c patchRegMulti fallback path walks.
-__attribute__((managed))
-luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry * EntryPointToTraceFunctionAddrMap;
+using LuthierPCUEntry = luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry;
+using LuthierPCUPass = luthier::PatchPCUsagesPass;
 
-__attribute__((managed))
+/// The runtime resolver table lives entirely in device memory: plain
+/// \c __device__ globals (zero-initialized by the loader) plus segments and a
+/// hash index allocated from the device heap. The table is written only by
+/// the device-side ctor of a loaded code object and read by waves, so nothing
+/// needs host-coherent memory. The host reads it back through
+/// \c hsa_memory_copy using the addresses waves pass in the miss hostcall
+/// (see \c InstrumentationPipelineTrait::patchPCUsagesHostCallback), and a
+/// device-function code object binds these globals to the enclosing kernel's
+/// definitions at load time.
+///
+/// Segments of the runtime resolver table's log. See \c PatchPCUsagesPass::getMapSegment for the layout. Segments
+/// are allocated on demand by the (single) writer and never moved or freed
+/// while the table is live, which is what lets readers walk it without a
+/// lock.
+__attribute__((device)) LuthierPCUEntry
+    *EntryPointToTraceFunctionAddrMapSegments[LuthierPCUPass::MapNumSegments];
+
+/// Number of published entries. The writer release-stores it after the
+/// entries it covers; readers acquire-load it and only look below it.
+__attribute__((device))
 std::uint32_t EntryPointToTraceFunctionAddrMapSize;
 
-__attribute__((managed))
-std::uint32_t EntryPointToTraceFunctionAddrMapMaxSize;
+/// Number of entries the enclosing kernel's own ctor published before the
+/// kernel was first dispatched. Their code is resident before any wave
+/// starts, so a hit on them needs no instruction-cache invalidation; every
+/// later entry belongs to a code object loaded while waves may be running.
+__attribute__((device))
+std::uint32_t EntryPointToTraceFunctionAddrMapStaticSize;
 
-/// Wave-uniform spinlock. Zero when free, one when held. The
-/// \c patchRegMulti fallback holds it across the entire read-then-
-/// hostcall region so the host callback can grow the table in place
-/// without racing concurrent readers.
-__attribute__((managed))
-std::uint32_t EntryPointToTraceFunctionAddrMapLock;
+/// Non-zero once the enclosing kernel's ctor has initialized the table.
+__attribute__((device))
+std::uint32_t EntryPointToTraceFunctionAddrMapInitialized;
+
+/// Open-addressing hash index (\c PatchPCUsagesPass::MapHashCapacity slots)
+/// over the table, allocated zeroed by the enclosing kernel's ctor. See
+/// \c PatchPCUsagesPass::getMapHashSlot.
+__attribute__((device)) LuthierPCUEntry *EntryPointToTraceFunctionAddrMapHash;
+
+//===----------------------------------------------------------------------===//
+// TEMPORARY profiling regions (SQ perf counters gated by MODE.DISABLE_PERF)
+//===----------------------------------------------------------------------===//
+
+/// Bit mask selecting which regions of the PC-patching hooks run with
+/// SQ performance counting enabled (MODE.DISABLE_PERF = 0). The host side of
+/// The mask is a compile-time constant, so every test below folds away.
+/// The tool is expected to set MODE.DISABLE_PERF = 1 at kernel start.
+enum LuthierPCUProfRegion : unsigned {
+  PCUProfHookMulti = 1u << 0,   ///< whole patchRegMulti body
+  PCUProfWalk = 1u << 2,        ///< lock-free table walk
+  PCUProfICacheInv = 1u << 3,   ///< the s_icache_inv itself
+  PCUProfHookSingle = 1u << 4,  ///< whole patchRegSingle body
+  PCUProfMiss = 1u << 5,        ///< hostcall miss path
+  PCUProfSkipICacheInv = 1u << 6, ///< not a region: drop s_icache_inv (A/B)
+  PCUProfStatic = 1u << 7,      ///< compile-time candidate compares
+  PCUProfReadReg = 1u << 8,     ///< readReg of the app's jump target
+  PCUProfWriteRes = 1u << 9,    ///< readfirstlane + writeReg of a hit
+  PCUProfOutsideHook = 1u << 10, ///< inverted: counting OFF inside the hooks
+  PCUProfForceMiss = 1u << 11,  ///< not a region: skip the hash (test host reads)
+};
+
+/// TEMPORARY: hard-coded profiling region mask (edit + rebuild to change).
+#ifndef LuthierPCUProfMask
+#define LuthierPCUProfMask 0u
+#endif
+
+/// hwreg(HW_REG_MODE, 26, 1): MODE.DISABLE_PERF on GFX9.
+#define LUTHIER_HWREG_MODE_DISABLE_PERF (1 | (26 << 6) | (0 << 11))
+
+#define LUTHIER_PCU_PROF_BEGIN(Bit)                                            \
+  do {                                                                         \
+    if (LuthierPCUProfMask & (Bit))                                            \
+      __builtin_amdgcn_s_setreg(LUTHIER_HWREG_MODE_DISABLE_PERF, 0);           \
+  } while (0)
+
+#define LUTHIER_PCU_PROF_END(Bit)                                              \
+  do {                                                                         \
+    if (LuthierPCUProfMask & (Bit))                                            \
+      __builtin_amdgcn_s_setreg(LUTHIER_HWREG_MODE_DISABLE_PERF, 1);           \
+  } while (0)
+
+/// Inverted region: counting is turned OFF inside it (use with counting left on
+/// at kernel start to measure everything except the hook bodies).
+#define LUTHIER_PCU_PROF_BEGIN_INV(Bit)                                        \
+  do {                                                                         \
+    if (LuthierPCUProfMask & (Bit))                                            \
+      __builtin_amdgcn_s_setreg(LUTHIER_HWREG_MODE_DISABLE_PERF, 1);           \
+  } while (0)
+
+#define LUTHIER_PCU_PROF_END_INV(Bit)                                          \
+  do {                                                                         \
+    if (LuthierPCUProfMask & (Bit))                                            \
+      __builtin_amdgcn_s_setreg(LUTHIER_HWREG_MODE_DISABLE_PERF, 0);           \
+  } while (0)
+
+#define LUTHIER_PCU_ICACHE_INV()                                               \
+  do {                                                                         \
+    if (!(LuthierPCUProfMask & PCUProfSkipICacheInv)) {                        \
+      LUTHIER_PCU_PROF_BEGIN(PCUProfICacheInv);                                \
+      luthier::sICacheInv();                                                   \
+      LUTHIER_PCU_PROF_END(PCUProfICacheInv);                                  \
+    }                                                                          \
+  } while (0)
 
 
 /// A set of statically-known \c EntryPointTraceFunctionEntry table +
@@ -119,13 +209,17 @@ patchRegSingle(llvm::MCRegister Reg, std::uint64_t FnHandleAddr);
   
 /// Variadic-template multi-target hook. Every pack element is a
 /// \c EntryPointTraceFunctionEntry enumerating one candidate branch target
-/// known statically. At runtime the hook reads \p Reg, checks each
-/// compile-time pair, writes the matching \c FnHandleAddr on hit, or drops
-/// through to the \c EntryPointToTraceFunctionAddrMap + hostcall fallback
-/// when nothing matches.
+/// known statically. At runtime the hook reads the app's jump target from
+/// \p SrcReg, checks each compile-time pair, writes the matching
+/// \c FnHandleAddr into \p DstReg on hit, or drops through to the
+/// \c EntryPointToTraceFunctionAddrMap + hostcall fallback when nothing
+/// matches. \p SrcReg is never written: it is the app's register and may stay
+/// live past the jump (e.g. a callee address reused by a later call), so it
+/// must keep holding the app-domain address.
 template <typename... Pairs>
 static __attribute__((device)) void
-patchRegMulti(llvm::MCRegister Reg, std::uint64_t HostFnPtr, Pairs... Ps);
+patchRegMulti(llvm::MCRegister SrcReg, llvm::MCRegister DstReg,
+              std::uint64_t HostFnPtr, Pairs... Ps);
 
 
 /// ctor used to dynamically allocate the
@@ -140,103 +234,113 @@ finiEntryPointToTraceFunctionAddrMap();
 
 
 
-__attribute__((device, used, constructor))
-void initEntryPointToTraceFunctionAddrMap() {
-  // Size the allocation to the codegen-time seed count + 5, so the host
-  // callback can append 5 more entries before it has to reallocate.
-  const std::uint32_t SeedN = EntryPointToTraceFunctionAddrMapSeedSize;
-
-  // Two entry modes: a first-time init that allocates a fresh runtime
-  // table sized to the seed + 5-entry slack, and an extend-into-place mode
-  // that keeps whatever entries a prior constructor already installed and
-  // appends this code object's seed to them. The pointer being non-null
-  // (paired with a non-zero \c MaxSize ) is the "already initialised" gate:
-  // it lets a later-loaded code object contribute its own trace-fn entries
-  // without a "discover the initial entry point" step at load time — the
-  // table just grows.
-  if (EntryPointToTraceFunctionAddrMap != nullptr &&
-      EntryPointToTraceFunctionAddrMapMaxSize > 0u) {
-    const std::uint32_t OldSize = EntryPointToTraceFunctionAddrMapSize;
-    const std::uint32_t Needed = OldSize + SeedN;
-    if (Needed > EntryPointToTraceFunctionAddrMapMaxSize) {
-      // Grow to \c Needed + 5-entry slack so subsequent extends /
-      // host-callback appends have headroom.
-      const std::uint32_t NewCapacity = Needed + 5u;
-      auto NewBuf = static_cast<luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry *>(malloc(sizeof(luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry) * NewCapacity));
-      for (std::uint32_t I = 0; I < OldSize; ++I)
-        NewBuf[I] = EntryPointToTraceFunctionAddrMap[I];
-      // Deliberately do NOT free the old buffer here. This constructor does
-      // not hold \c EntryPointToTraceFunctionAddrMapLock (it cannot: a
-      // reader in \c patchRegMultiFallback holds that lock across its
-      // hostcall, and the host's response to a miss is to load the code
-      // object whose ctor this is, so acquiring it here would deadlock).
-      // Readers therefore run concurrently with this extend, and they load
-      // the map pointer and the count as two separate acquire loads, so one
-      // can still be walking the old array when the pointer swap below
-      // lands. The table holds a handful of 16-byte entries and only grows
-      // when a new code object is loaded, so retaining the old array is far
-      // cheaper than a use-after-free. The destructor frees the live one.
-      __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapMaxSize,
-                              NewCapacity, __ATOMIC_RELAXED,
-                              __MEMORY_SCOPE_DEVICE);
-      __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMap, NewBuf,
-                              __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    }
-    for (std::uint32_t I = 0; I < SeedN; ++I)
-      EntryPointToTraceFunctionAddrMap[OldSize + I] =
-          EntryPointToTraceFunctionAddrMapSeed[I];
-    // Release-store the count at agent scope: it is what publishes the entries
-    // written just above to waves of other dispatches that are already
-    // running and polling this table. Those waves acquire-load it in
-    // \c patchRegMultiFallback, so a plain store here would leave them reading
-    // a stale count out of an incoherent scalar cache and falling back to the
-    // host forever.
-    __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapSize, Needed,
-                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+/// Append \p N entries to the runtime table and publish them. Must only be
+/// called by the table's single writer (see \c PatchPCUsagesPass).
+/// Insert \p E into the hash index; \p Dynamic sets
+/// \c PatchPCUsagesPass::MapHashDynamicBit on the stored handle. The value is
+/// stored before the key, and both are published by the caller's release
+/// store of the table size. A full index silently drops the entry: it stays
+/// in the log and the host serves it.
+__attribute__((device)) static void
+insertIntoEntryPointToTraceFunctionAddrMapHash(const LuthierPCUEntry &E,
+                                               bool Dynamic) {
+  LuthierPCUEntry *H = __scoped_atomic_load_n(
+      &EntryPointToTraceFunctionAddrMapHash, __ATOMIC_RELAXED,
+      __MEMORY_SCOPE_DEVICE);
+  if (H == nullptr || E.TraceAddr == 0)
+    return;
+  const std::uint32_t Mask = LuthierPCUPass::MapHashCapacity - 1u;
+  std::uint32_t Slot = LuthierPCUPass::getMapHashSlot(E.TraceAddr);
+  for (std::uint32_t Probe = 0; Probe < LuthierPCUPass::MapHashCapacity;
+       ++Probe, Slot = (Slot + 1u) & Mask) {
+    const std::uint64_t Key = __scoped_atomic_load_n(
+        &H[Slot].TraceAddr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    if (Key == E.TraceAddr)
+      return; // already indexed
+    if (Key != 0)
+      continue;
+    __scoped_atomic_store_n(
+        &H[Slot].FnHandleAddr,
+        E.FnHandleAddr | (Dynamic ? LuthierPCUPass::MapHashDynamicBit : 0),
+        __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    __scoped_atomic_store_n(&H[Slot].TraceAddr, E.TraceAddr, __ATOMIC_RELAXED,
+                            __MEMORY_SCOPE_DEVICE);
     return;
   }
+}
 
-  // First-time init: size the allocation to the codegen-time seed count
-  // + 5, so the host callback can append 5 more entries before it has to
-  // reallocate.
-  const std::uint32_t Capacity = SeedN + 5u;
-  auto *Buf = static_cast<luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry *>(malloc(sizeof(luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry) * Capacity));
-  // Copy the constant-AS seed entries into the freshly-allocated runtime
-  // table. Ordering matches the seed exactly.
-  for (std::uint32_t I = 0; I < SeedN; ++I)
-    Buf[I] = EntryPointToTraceFunctionAddrMapSeed[I];
-  __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapMaxSize, Capacity,
-                          __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-  // Publish the buffer, then the count, as agent-scope release stores — the
-  // same publication the extend-into-place path above performs, for the same
-  // reason. This path used plain stores, and a plain store publishes nothing:
-  // the readers in \c patchRegMultiFallback acquire-load these locations, and
-  // an acquire only pairs with a release. The seed entries therefore stayed
-  // invisible, every wave read the zero-initialized count, walked an empty
-  // table, missed, and issued its own hostcall — the host resolving each one
-  // correctly from the same addresses, which masks the bug as "slow" rather
-  // than "wrong". The spinlock cannot help with this: it serializes the
-  // waves faithfully, but what it guards is a read that always returns empty.
-  // The count goes last because its release also publishes the entries and
-  // the buffer pointer stored before it.
-  __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMap, Buf,
+__attribute__((device)) static void
+appendToEntryPointToTraceFunctionAddrMap(const LuthierPCUEntry *Src,
+                                         std::uint32_t N, bool Dynamic) {
+  const std::uint32_t Old = __scoped_atomic_load_n(
+      &EntryPointToTraceFunctionAddrMapSize, __ATOMIC_RELAXED,
+      __MEMORY_SCOPE_DEVICE);
+  for (std::uint32_t I = 0; I < N; ++I) {
+    const std::uint32_t Idx = Old + I;
+    const unsigned Seg = LuthierPCUPass::getMapSegment(Idx);
+    LuthierPCUEntry *S = __scoped_atomic_load_n(
+        &EntryPointToTraceFunctionAddrMapSegments[Seg], __ATOMIC_RELAXED,
+        __MEMORY_SCOPE_DEVICE);
+    if (S == nullptr) {
+      S = static_cast<LuthierPCUEntry *>(malloc(
+          sizeof(LuthierPCUEntry) * LuthierPCUPass::getMapSegmentCapacity(Seg)));
+      // Published to readers by the release store of the count below.
+      __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapSegments[Seg], S,
+                              __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    S[Idx - LuthierPCUPass::getMapSegmentStart(Seg)] = Src[I];
+    insertIntoEntryPointToTraceFunctionAddrMapHash(Src[I], Dynamic);
+  }
+  // Release-store the count at agent scope: it publishes the entries (and any
+  // new segment pointer) written above to waves of other dispatches that are
+  // already running and scanning this table.
+  __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapSize, Old + N,
                           __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-  __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapSize, SeedN,
-                          __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-  // NOTE: the lock is intentionally not reset here. It is zero-initialized,
-  // and this constructor can run while a reader of a previously loaded code
-  // object holds it (that reader's hostcall is what triggered this load), so
-  // storing 0 would release a lock this kernel does not own.
+}
+
+__attribute__((device, used, constructor))
+void initEntryPointToTraceFunctionAddrMap() {
+  const std::uint32_t SeedN = EntryPointToTraceFunctionAddrMapSeedSize;
+  // The enclosing kernel's code object is loaded (and its ctor run) before the
+  // kernel is ever dispatched, so its seed entries count as static. A device
+  // function's code object is loaded from the host miss callback while the
+  // kernel's waves may be running: its globals are bound to the kernel's, the
+  // table is already initialized, and its entries are appended as dynamic.
+  const bool FirstInit =
+      __scoped_atomic_load_n(&EntryPointToTraceFunctionAddrMapInitialized,
+                             __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) == 0u;
+  if (FirstInit) {
+    const std::size_t HashBytes =
+        sizeof(LuthierPCUEntry) * LuthierPCUPass::MapHashCapacity;
+    auto *H = static_cast<LuthierPCUEntry *>(malloc(HashBytes));
+    if (H != nullptr)
+      __builtin_memset(H, 0, HashBytes);
+    __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapHash, H,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapStaticSize, SeedN,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    __scoped_atomic_store_n(&EntryPointToTraceFunctionAddrMapInitialized, 1u,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  }
+  appendToEntryPointToTraceFunctionAddrMap(EntryPointToTraceFunctionAddrMapSeed,
+                                           SeedN, /*Dynamic=*/!FirstInit);
 }
 
 __attribute__((device, used, destructor))
 void finiEntryPointToTraceFunctionAddrMap() {
-  if (EntryPointToTraceFunctionAddrMap != nullptr) {
-    free(EntryPointToTraceFunctionAddrMap);
-    EntryPointToTraceFunctionAddrMap = nullptr;
+  for (unsigned Seg = 0; Seg < LuthierPCUPass::MapNumSegments; ++Seg) {
+    if (EntryPointToTraceFunctionAddrMapSegments[Seg] != nullptr) {
+      free(EntryPointToTraceFunctionAddrMapSegments[Seg]);
+      EntryPointToTraceFunctionAddrMapSegments[Seg] = nullptr;
+    }
+  }
+  if (EntryPointToTraceFunctionAddrMapHash != nullptr) {
+    free(EntryPointToTraceFunctionAddrMapHash);
+    EntryPointToTraceFunctionAddrMapHash = nullptr;
   }
   EntryPointToTraceFunctionAddrMapSize = 0;
-  EntryPointToTraceFunctionAddrMapMaxSize = 0;
+  EntryPointToTraceFunctionAddrMapStaticSize = 0;
+  EntryPointToTraceFunctionAddrMapInitialized = 0;
 }
 
 // ROCm device libraries' host-function-call hostcall entrypoint.
@@ -251,84 +355,77 @@ __ockl_call_host_function(unsigned long fptr, unsigned long arg0,
 
 __attribute__((device, used)) void
 patchRegSingle(llvm::MCRegister Reg, std::uint64_t FnHandleAddr) {
+  LUTHIER_PCU_PROF_BEGIN_INV(PCUProfOutsideHook);
+  LUTHIER_PCU_PROF_BEGIN(PCUProfHookSingle);
   luthier::writeReg<std::uint64_t>(Reg, FnHandleAddr);
+  LUTHIER_PCU_PROF_END(PCUProfHookSingle);
+  LUTHIER_PCU_PROF_END_INV(PCUProfOutsideHook);
 }
 
 
 /// Shared fallback body used by every explicit instantiation of
 /// \c Parser::patchRegMulti once its compile-time candidate list has been
-/// exhausted. Acquires \c EntryPointToTraceFunctionAddrMapLock, walks the runtime table,
-/// hands unresolved traces to the host callback (which appends under the
-/// lock), then releases and installs the resolved handle. Always inlined
-/// so the codegen-time-match hot path stays cheap and the lock's atomic
-/// operands remain compile-time constants (scalar-atomic-eligible in the
-/// AMDGPU backend).
+/// exhausted. Probes the runtime table's hash index without any lock (see
+/// \c PatchPCUsagesPass::getMapHashSlot) and on a miss hands the trace
+/// address to the host callback, which serializes misses, instruments and
+/// loads the callee once, and returns its handle.
 __attribute__((always_inline, device)) inline void
-patchRegMultiFallback(llvm::MCRegister Reg, std::uint64_t Cur,
+patchRegMultiFallback(llvm::MCRegister DstReg, std::uint64_t Cur,
                       std::uint64_t HostFnPtr) {
-  // Acquire the wave-uniform spinlock. No lane guard is needed: every payload
-  // the PC patcher injects runs in \c PayloadLaneMode::SingleLane , so the
-  // injected-payload prologue has already forced <tt>EXEC = 1</tt> and only
-  // lane 0 is executing this body. Guarding on \c __lane_id() here would be
-  // worse than redundant — the compiler structurizes the guarded CAS loop by
-  // masking EXEC, which retires the winning lane out of EXEC before the
-  // matching release below and deadlocks the wave.
-  while (atomicCAS(&EntryPointToTraceFunctionAddrMapLock, 0u,
-                   1u) != 0u) {
-  }
-
-  // Every read of the table has to be an agent-scope acquire load, not a plain
-  // one.
-  //
-  // The table is published by a *different* dispatch: the ctor of the
-  // device-function code object the host loads on a miss. A wave that is
-  // already running when that happens has cached these locations, and because
-  // they are wave-uniform the compiler reads them with scalar loads whose
-  // cache is not coherent with another kernel's stores. The symptom is
-  // asymmetric and easy to misread: the map pointer is written by the
-  // enclosing kernel's own ctor *before* the wave launches, so its cached
-  // value is correct, while the count goes 0 → 1 *after* the wave starts, so
-  // the wave keeps seeing 0, walks nothing, and falls through to the host on
-  // every single call — which then resolves it fine from the same addresses.
-  // The entries themselves are written by that same later dispatch, so they
-  // need the same treatment.
-  //
-  // The spinlock above is already an atomic, which is why it works; these were
-  // the reads left behind.
-  const auto *BR = __scoped_atomic_load_n(
-      &EntryPointToTraceFunctionAddrMap, __ATOMIC_ACQUIRE,
+  LUTHIER_PCU_PROF_BEGIN(PCUProfWalk);
+  // Acquire-load the published count at agent scope. It pairs with the
+  // writer's release store, which makes the hash slots it wrote before it
+  // visible — including ones published by a different dispatch (the ctor of a
+  // device function loaded after this wave started). The probes below are
+  // relaxed atomics so the compiler cannot serve them from the incoherent
+  // scalar cache.
+  (void)__scoped_atomic_load_n(&EntryPointToTraceFunctionAddrMapSize,
+                               __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+  const LuthierPCUEntry *H = __scoped_atomic_load_n(
+      &EntryPointToTraceFunctionAddrMapHash, __ATOMIC_RELAXED,
       __MEMORY_SCOPE_DEVICE);
-  const std::uint32_t BRN = __scoped_atomic_load_n(
-      &EntryPointToTraceFunctionAddrMapSize, __ATOMIC_ACQUIRE,
-      __MEMORY_SCOPE_DEVICE);
-  for (std::uint32_t I = 0; I < BRN; ++I) {
-    const std::uint64_t TraceAddr = __scoped_atomic_load_n(
-        &BR[I].TraceAddr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    if (TraceAddr == Cur) {
-      // Invalidate before installing the handle: the entry we just hit may
-      // have been contributed by a code object loaded after this wave
-      // started, so this CU's instruction cache can hold stale lines covering
-      // the target. s_icache_inv only affects the issuing CU, so every wave
-      // that resolves has to do this — not just the one that took the
-      // hostcall.
-      luthier::sICacheInv();
-
-      const std::uint64_t Handle = __scoped_atomic_load_n(
-          &BR[I].FnHandleAddr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  if (H != nullptr && !(LuthierPCUProfMask & PCUProfForceMiss)) {
+    const std::uint32_t Mask = LuthierPCUPass::MapHashCapacity - 1u;
+    std::uint32_t Slot = LuthierPCUPass::getMapHashSlot(Cur);
+    for (std::uint32_t Probe = 0; Probe < LuthierPCUPass::MapHashCapacity;
+         ++Probe, Slot = (Slot + 1u) & Mask) {
+      const std::uint64_t Key = __scoped_atomic_load_n(
+          &H[Slot].TraceAddr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+      if (Key == 0)
+        break; // empty slot: not indexed
+      if (Key != Cur)
+        continue;
+      const std::uint64_t Stored = __scoped_atomic_load_n(
+          &H[Slot].FnHandleAddr, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+      if (Stored == 0)
+        break; // key visible before its value: let the host resolve it
+      LUTHIER_PCU_PROF_END(PCUProfWalk);
+      // An entry appended after the kernel's own seed can point at code
+      // loaded after this wave started, whose lines this CU's instruction
+      // cache may still hold stale. s_icache_inv only affects the issuing CU,
+      // so every wave that resolves such an entry has to issue it.
+      if (Stored & LuthierPCUPass::MapHashDynamicBit)
+        LUTHIER_PCU_ICACHE_INV();
+      LUTHIER_PCU_PROF_BEGIN(PCUProfWriteRes);
+      const std::uint64_t Handle = Stored & ~LuthierPCUPass::MapHashDynamicBit;
       const unsigned HandleLo = __builtin_amdgcn_readfirstlane(
           static_cast<unsigned>(Handle & 0xffffffffu));
       const unsigned HandleHi =
           __builtin_amdgcn_readfirstlane(static_cast<unsigned>(Handle >> 32));
       luthier::writeReg<std::uint64_t>(
-          Reg, (static_cast<std::uint64_t>(HandleHi) << 32) |
-                   static_cast<std::uint64_t>(HandleLo));
-      atomicExch(&EntryPointToTraceFunctionAddrMapLock, 0u);
+          DstReg, (static_cast<std::uint64_t>(HandleHi) << 32) |
+                      static_cast<std::uint64_t>(HandleLo));
+      LUTHIER_PCU_PROF_END(PCUProfWriteRes);
       return;
     }
   }
+  LUTHIER_PCU_PROF_END(PCUProfWalk);
+  LUTHIER_PCU_PROF_BEGIN(PCUProfMiss);
 
-  // Miss: hand off to the host, still holding the lock so the callback can
-  // safely append to (or reallocate) the table under exclusive access.
+  // Miss: hand off to the host. No lock is held: concurrent misses on the
+  // same address each issue a hostcall, and the host callback serializes them
+  // and re-checks the table, so only the first one instruments and loads the
+  // callee (whose ctor appends it to the table).
   const auto DispatchPacketAddr =
       reinterpret_cast<unsigned long>(__builtin_amdgcn_dispatch_ptr());
   // The hostcall is issued from a single lane, but the single lane comes from
@@ -336,39 +433,28 @@ patchRegMultiFallback(llvm::MCRegister Reg, std::uint64_t Cur,
   // It matters that only one lane runs it: the FUNCTION_CALL service answers
   // *per active lane* — HostcallBuffer::processPackets walks the packet's
   // ActiveMask and invokes the host function once for every set bit — so a
-  // wave-wide call would run the resolver popcount(exec) times, 64 identical
-  // callbacks for one wave-uniform miss. The spinlock does not prevent that:
-  // it serializes *waves*, while the duplication happens inside a single lock
-  // hold across the lanes of one wave. Every input here (Cur, HostFnPtr, the
-  // three table addresses, the dispatch pointer) is wave-uniform, so the one
-  // active lane's answer is the whole wave's answer.
+  // wave-wide call would run the resolver popcount(exec) times.
   __luthier_ockl_long2 Result = __ockl_call_host_function(
       HostFnPtr, static_cast<unsigned long>(Cur), DispatchPacketAddr,
-      reinterpret_cast<unsigned long>(&EntryPointToTraceFunctionAddrMap),
+      reinterpret_cast<unsigned long>(&EntryPointToTraceFunctionAddrMapSegments),
       reinterpret_cast<unsigned long>(&EntryPointToTraceFunctionAddrMapSize),
-      reinterpret_cast<unsigned long>(&EntryPointToTraceFunctionAddrMapMaxSize),
-      0, 0);
+      0, 0, 0);
   auto Handle = static_cast<std::uint64_t>(Result[0]);
-  atomicExch(&EntryPointToTraceFunctionAddrMapLock, 0u);
-  // The hostcall's side effect is that the host loads a *new code object*
-  // holding the callee this wave is about to branch to. Those instruction
-  // bytes are written after the wave started, so this CU's instruction cache
-  // can still hold stale lines covering that range — the wave then fetches
-  // garbage at the target and takes an instruction-fetch memory violation
-  // right at the callee's entry. Invalidate before the resolved handle is
-  // installed into \p Reg and branched through. s_icache_inv is a scalar op
-  // that retires once per wave regardless of EXEC, so issuing it from the
-  // single active lane still covers the whole wave.
-  luthier::sICacheInv();
-  // Pull the answer out of the one active lane; \c Reg is a scalar register,
-  // so the value written has to be wave-uniform.
+  // The hostcall's side effect may be that the host loads a *new code object*
+  // holding the callee this wave is about to branch to, so this CU's
+  // instruction cache can hold stale lines covering it. Invalidate before the
+  // resolved handle is installed and branched through.
+  LUTHIER_PCU_ICACHE_INV();
+  // Pull the answer out of the one active lane; \c DstReg is a scalar
+  // register, so the value written has to be wave-uniform.
   const unsigned HandleLo = __builtin_amdgcn_readfirstlane(
       static_cast<unsigned>(Handle & 0xffffffffu));
   const unsigned HandleHi =
       __builtin_amdgcn_readfirstlane(static_cast<unsigned>(Handle >> 32));
   luthier::writeReg<std::uint64_t>(
-      Reg, (static_cast<std::uint64_t>(HandleHi) << 32) |
-               static_cast<std::uint64_t>(HandleLo));
+      DstReg, (static_cast<std::uint64_t>(HandleHi) << 32) |
+                  static_cast<std::uint64_t>(HandleLo));
+  LUTHIER_PCU_PROF_END(PCUProfMiss);
 }
 
 
@@ -379,8 +465,14 @@ patchRegMultiFallback(llvm::MCRegister Reg, std::uint64_t Cur,
 
 template <typename... Pairs>
 __attribute__((device, used)) void patchRegMulti(
-    llvm::MCRegister Reg, std::uint64_t HostFnPtr, Pairs... Ps) {
-  const auto Cur = luthier::readReg<std::uint64_t>(Reg);
+    llvm::MCRegister SrcReg, llvm::MCRegister DstReg, std::uint64_t HostFnPtr,
+    Pairs... Ps) {
+  LUTHIER_PCU_PROF_BEGIN_INV(PCUProfOutsideHook);
+  LUTHIER_PCU_PROF_BEGIN(PCUProfHookMulti);
+  LUTHIER_PCU_PROF_BEGIN(PCUProfReadReg);
+  const auto Cur = luthier::readReg<std::uint64_t>(SrcReg);
+  LUTHIER_PCU_PROF_END(PCUProfReadReg);
+  LUTHIER_PCU_PROF_BEGIN(PCUProfStatic);
   // Fold expression over the parameter pack: for every pair, check
   // \c TraceAddr against \c Cur; on a match, write \c FnHandleAddr and
   // fold-return \c true so the \c || short-circuits the remaining pairs.
@@ -388,33 +480,36 @@ __attribute__((device, used)) void patchRegMulti(
   // conditional writes — no stack-materialized array, no loop counter.
   const bool Matched =
       ((Ps.TraceAddr == Cur &&
-        (luthier::writeReg<std::uint64_t>(Reg, Ps.FnHandleAddr), true)) ||
+        (luthier::writeReg<std::uint64_t>(DstReg, Ps.FnHandleAddr), true)) ||
        ...);
+  LUTHIER_PCU_PROF_END(PCUProfStatic);
   if (!Matched)
-    patchRegMultiFallback(Reg, Cur, HostFnPtr);
+    patchRegMultiFallback(DstReg, Cur, HostFnPtr);
+  LUTHIER_PCU_PROF_END(PCUProfHookMulti);
+  LUTHIER_PCU_PROF_END_INV(PCUProfOutsideHook);
 }
 
 
 // Force emission of each specialization.
 template __attribute__((device, used)) void
-patchRegMulti<luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(llvm::MCRegister, std::uint64_t,
+patchRegMulti<luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(llvm::MCRegister, llvm::MCRegister, std::uint64_t,
                                   luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry);
 template __attribute__((device, used)) void
 patchRegMulti<
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(
-    llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
+    llvm::MCRegister, llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry);
 template __attribute__((device, used)) void
 patchRegMulti<
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(
-    llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
+    llvm::MCRegister, llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry);
 template __attribute__((device, used)) void
 patchRegMulti<
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(
-    llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
+    llvm::MCRegister, llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry);
 template __attribute__((device, used)) void
@@ -422,7 +517,7 @@ patchRegMulti<
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry>(
-    llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
+    llvm::MCRegister, llvm::MCRegister, std::uint64_t, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry,
     luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry, luthier::PatchPCUsagesPass::EntryPointTraceFunctionEntry);
 
@@ -488,10 +583,15 @@ buildTraceAddrIndex(const PrototypeCallGraph &CG) {
 }
 
 /// Find a dead SGPR pair at `MI` for use as a scavenged jump-target register
-/// for `S_CALL_B64` / `S_ADD_PC_I64` rewrites.
-static llvm::MCRegister scavengeSReg64PairAt(const llvm::MachineInstr &MI,
-                                      const IPPredicatedCFG &IPCFG,
-                                      const IPPredicatedLiveness &IPLiveness) {
+/// for `S_SETPC_B64` / `S_SWAPPC_B64` / `S_CALL_B64` / `S_ADD_PC_I64`
+/// rewrites. Liveness is taken just after \p MI ; pairs overlapping any
+/// register in \p Exclude are skipped regardless (e.g. the app's jump-target
+/// register, which the payload reads, and a swappc's return-address pair,
+/// which is materialized before the jump).
+static llvm::MCRegister
+scavengeSReg64PairAt(const llvm::MachineInstr &MI, const IPPredicatedCFG &IPCFG,
+                     const IPPredicatedLiveness &IPLiveness,
+                     llvm::ArrayRef<llvm::MCRegister> Exclude = {}) {
   const llvm::MachineFunction &MF = *MI.getMF();
   const auto &ST = MF.getSubtarget();
   const auto &TRI = *ST.getRegisterInfo();
@@ -524,6 +624,10 @@ static llvm::MCRegister scavengeSReg64PairAt(const llvm::MachineInstr &MI,
     Live.stepBackward(*It);
 
   for (llvm::MCPhysReg Reg : llvm::AMDGPU::SReg_64RegClass) {
+    if (llvm::any_of(Exclude, [&](llvm::MCRegister X) {
+          return X && TRI.regsOverlap(X, Reg);
+        }))
+      continue;
     if (Live.available(MRI, Reg))
       return llvm::MCRegister(Reg);
   }
@@ -1030,7 +1134,8 @@ buildSingleArgs(llvm::Module &IModule, llvm::MCRegister Reg,
 
 /// Build the args vector for a call to
 /// \c Parser::patchRegMulti<EntryPointTraceFunctionEntry, ..., EntryPointTraceFunctionEntry>. Signature:
-///   \c void(MCRegister, uint64_t HostFnPtr, EntryPointTraceFunctionEntry, ..., EntryPointTraceFunctionEntry).
+///   \c void(MCRegister SrcReg, MCRegister DstReg, uint64_t HostFnPtr,
+///   EntryPointTraceFunctionEntry, ..., EntryPointTraceFunctionEntry).
 ///
 /// HIP-Clang lowers each \c EntryPointTraceFunctionEntry by-value parameter on
 /// the AMDGPU device ABI in one of two ways depending on how many previous
@@ -1056,7 +1161,7 @@ buildSingleArgs(llvm::Module &IModule, llvm::MCRegister Reg,
 /// \c Prototype::createInjectedPayload).
 static llvm::SmallVector<llvm::Value *, 8>
 buildMultiHookArgs(llvm::Module &IModule, llvm::Function &Hook,
-                   llvm::MCRegister Reg,
+                   llvm::MCRegister SrcReg, llvm::MCRegister DstReg,
                    llvm::ArrayRef<llvm::Function *> Targets,
                    llvm::ArrayRef<std::uint64_t> TraceAddrs,
                    std::uint64_t HostFnPtr,
@@ -1069,11 +1174,13 @@ buildMultiHookArgs(llvm::Module &IModule, llvm::Function &Hook,
   llvm::FunctionType *FTy = Hook.getFunctionType();
 
   llvm::SmallVector<llvm::Value *, 8> Args;
-  Args.push_back(llvm::ConstantInt::get(I32Ty, Reg.id()));
+  Args.push_back(llvm::ConstantInt::get(I32Ty, SrcReg.id()));
+  Args.push_back(llvm::ConstantInt::get(I32Ty, DstReg.id()));
   Args.push_back(llvm::ConstantInt::get(I64Ty, HostFnPtr));
 
-  // Params 0..1 are Reg + HostFnPtr; the rest are the EntryPointTraceFunctionEntry pack.
-  unsigned ParamIdx = 2;
+  // Params 0..2 are SrcReg + DstReg + HostFnPtr; the rest are the
+  // EntryPointTraceFunctionEntry pack.
+  unsigned ParamIdx = 3;
   const unsigned NumParams = FTy->getNumParams();
   for (unsigned I = 0, E = Targets.size(); I != E; ++I) {
     llvm::Constant *TraceC = llvm::ConstantInt::get(I64Ty, TraceAddrs[I]);
@@ -1195,7 +1302,9 @@ resolveSiteAtAddr(const RunContext &RC, std::optional<std::uint64_t> Addr) {
   return It->second;
 }
 
-/// Inject the appropriate hook for \p Reg at \p MI: either
+/// Inject the appropriate hook at \p MI that translates the app-domain jump
+/// target held in \p SrcReg into its trace-function handle and writes it to
+/// \p DstReg : either
 /// \c patchRegSingle (fully-resolved single target) or an explicit
 /// specialization of \c PatchRegMultiHook<N>::hook for N ∈ [1..5]. Extra
 /// codegen-time candidates beyond \c MaxMultiHookN are dropped from the
@@ -1210,12 +1319,13 @@ resolveSiteAtAddr(const RunContext &RC, std::optional<std::uint64_t> Addr) {
 /// guarded CAS loop masks the winning lane out of EXEC before it can release
 /// the lock.
 llvm::Error injectRegPatchPayload(RunContext &RC, llvm::MachineInstr &MI,
-                                  llvm::MCRegister Reg,
+                                  llvm::MCRegister SrcReg,
+                                  llvm::MCRegister DstReg,
                                   const SiteResolution &SR) {
   // Fast path: exactly one target and the site is fully resolved. This maps
   // to the direct write in `patchRegSingle`, no fallback needed.
   if (SR.Targets.size() == 1 && !SR.IsIncomplete) {
-    auto Args = buildSingleArgs(RC.IModule, Reg, SR.Targets.front());
+    auto Args = buildSingleArgs(RC.IModule, DstReg, SR.Targets.front());
     return RC.P
         .createInjectedPayload(*RC.PatchRegSingleFn, MI, RC.IFAM, Args,
                                luthier::PayloadLaneMode::SingleLane)
@@ -1273,7 +1383,8 @@ llvm::Error injectRegPatchPayload(RunContext &RC, llvm::MachineInstr &MI,
           MI, RC.IFAM,
           [&](llvm::IRBuilderBase &Builder) -> llvm::Error {
             llvm::SmallVector<llvm::Value *, 8> HookArgs = buildMultiHookArgs(
-                RC.IModule, *Hook, Reg, Targets, TraceAddrs, RC.HostFnPtr,
+                RC.IModule, *Hook, SrcReg, DstReg, Targets, TraceAddrs,
+                RC.HostFnPtr,
                 Builder);
             llvm::CallInst *HookCall = Builder.CreateCall(Hook, HookArgs);
             llvm::InlineFunctionInfo IFI;
@@ -1300,12 +1411,34 @@ void rewriteGetPC(llvm::MachineInstr &MI, std::uint64_t TraceAddr) {
   MI.eraseFromParent();
 }
 
-/// S_SETPC_B64: inject a payload that writes the resolved handle into
-/// operand-0's register at runtime; leave the jump in place.
+/// S_SETPC_B64: scavenge an SReg_64 pair, inject a payload that translates
+/// operand-0's app-domain target into the scavenged pair, and retarget the
+/// jump at the scavenged pair.
+///
+/// The app's target register is left untouched on purpose: the app may keep
+/// it live past the jump (e.g. a callee address the compiler reuses for a
+/// later call). Writing the instrumented handle back into it would hand that
+/// later jump an instrumented address, which the runtime resolver cannot
+/// match and the host would then try to lift as app code.
 llvm::Error rewriteSetPC(RunContext &RC, llvm::MachineInstr &MI) {
-  llvm::MCRegister TargetReg = MI.getOperand(0).getReg().asMCReg();
+  const auto &MF = *MI.getMF();
+  llvm::MachineOperand &TargetMO = MI.getOperand(0);
+  const llvm::MCRegister TargetReg = TargetMO.getReg().asMCReg();
+
+  llvm::MCRegister ScavPair =
+      scavengeSReg64PairAt(MI, RC.IPCFG, RC.IPLiveness, {TargetReg});
+  if (!ScavPair)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: could not scavenge SReg_64 for S_SETPC_B64 "
+        "target in MF '{0}' MBB {1}",
+        MF.getName(), MI.getParent()->getNumber()));
+
   auto SR = resolveSiteAtAddr(RC, getMITraceAddr(MI));
-  return injectRegPatchPayload(RC, MI, TargetReg, SR);
+  if (auto Err = injectRegPatchPayload(RC, MI, TargetReg, ScavPair, SR))
+    return Err;
+
+  TargetMO.setReg(ScavPair);
+  return llvm::Error::success();
 }
 
 /// Drop the synthetic \c S_ENDPGM continuation \c CodeDiscoveryPass placed
@@ -1355,24 +1488,37 @@ llvm::Error rewriteSwapPC(RunContext &RC, llvm::MachineInstr &MI,
   const llvm::MCRegister DstPair = MI.getOperand(0).getReg();
   const llvm::MCRegister TargetReg = MI.getOperand(1).getReg().asMCReg();
 
+  // 0. Scavenge a pair for the translated target. It must not overlap the
+  //    app's target register (read by the payload, and kept intact for the
+  //    app — see rewriteSetPC) nor the return-address pair materialized
+  //    below.
+  llvm::MCRegister ScavPair = scavengeSReg64PairAt(
+      MI, RC.IPCFG, RC.IPLiveness, {TargetReg, DstPair});
+  if (!ScavPair)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: could not scavenge SReg_64 for S_SWAPPC_B64 "
+        "target in MF '{0}' MBB {1}",
+        MF.getName(), MBB.getNumber()));
+
   // 1. Manually pre-write the RA reg with the trace-domain return address.
   emitMaterialize64BitImm(MBB, MI, DstPair, TraceAddr + 4, TII, TRI);
 
-  // 2. Inject the target-reg payload — it patches TargetReg to the handle
-  //    of the resolved trace Function before the jump fires.
+  // 2. Inject the target-reg payload — it translates TargetReg into the
+  //    handle of the resolved trace Function, written to ScavPair, before
+  //    the jump fires.
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
-  if (auto Err = injectRegPatchPayload(RC, MI, TargetReg, SR))
+  if (auto Err = injectRegPatchPayload(RC, MI, TargetReg, ScavPair, SR))
     return Err;
 
-  // 3. Convert S_SWAPPC_B64 into a plain S_SETPC_B64: build a fresh MI
-  //    that inherits only the callee-reg operand, then drop the original.
+  // 3. Convert S_SWAPPC_B64 into a plain S_SETPC_B64 through ScavPair: build
+  //    a fresh MI, then drop the original.
   //    Copy the pcsections MDNode (\c TargetMachineInstrMDNode) across so
   //    downstream analyses still see the same trace address / relaxation
   //    flag / retranslation bit on the rewritten jump.
   const llvm::DebugLoc DL = MI.getDebugLoc();
   llvm::MDNode *TraceMD = MI.getPCSections();
   auto NewMI = llvm::BuildMI(MBB, MI, DL, TII.get(llvm::AMDGPU::S_SETPC_B64_return))
-                   .addReg(TargetReg);
+                   .addReg(ScavPair);
   if (TraceMD)
     NewMI->setPCSections(*MI.getMF(), TraceMD);
   MI.eraseFromParent();
@@ -1405,7 +1551,7 @@ llvm::Error rewriteCall(RunContext &RC, llvm::MachineInstr &MI,
 
   // Inject the callee-reg patch payload against the scavenged pair.
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
-  if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, SR))
+  if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, ScavPair, SR))
     return Err;
 
   // Emit `S_SETPC_B64 <scavenged>` and carry the original S_CALL_B64's
@@ -1437,7 +1583,7 @@ llvm::Error rewriteAddPC(RunContext &RC, llvm::MachineInstr &MI,
         MF.getName(), MBB.getNumber()));
 
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
-  if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, SR))
+  if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, ScavPair, SR))
     return Err;
 
   // Emit `S_SETPC_B64 <scavenged>` and carry the original S_ADD_PC_I64's
@@ -1558,6 +1704,7 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
   llvm::SubtargetFeatures Features(TM.getTargetFeatureString());
   if (auto Err = OffloadParser->parseAndLinkIntoModule(CPU, Features, IModule))
     return EmitAndReturn(std::move(Err), /*Mutated=*/false);
+
 
   // Fetch the callgraph before the ctor/dtor decision — the kernel-entry
   // path can short-circuit the whole runtime resolver setup when every

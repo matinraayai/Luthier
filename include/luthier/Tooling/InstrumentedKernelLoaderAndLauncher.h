@@ -54,7 +54,7 @@
 /// \li <b>Instrumentation stack V#</b> — a swizzled buffer resource
 ///     descriptor covering the dispatch's whole instrumentation stack buffer
 ///     (built like ROCr's queue scratch descriptor, see
-///     \c buildInstrStackVSharp ). The prologue adds
+///     \c InstrumentationStack::buildVSharp ). The prologue adds
 ///     <tt>(flatBlockID * wavesPerBlock + waveInBlock) * perWaveSize</tt> to
 ///     its base address to obtain the current wavefront's instrumentation
 ///     stack, where \c flatBlockID is flattened with the hidden block counts
@@ -62,14 +62,13 @@
 ///     gets its own index), and \c wavesPerBlock / \c waveInBlock are
 ///     derived from the hidden group sizes. The buffer therefore holds
 ///     <tt>perWaveSize * totalWavesInTheDispatch</tt> bytes (see
-///     \c getNumWavesInDispatch ). It is allocated by
-///     \c overrideWithInstrumented for every launch out of the agent's
-///     coarse-grained device memory, and freed with the returned
-///     \c ExtendedKernargBuffer .
+///     \c InstrumentationStack::getNumWavesInDispatch ). It is owned by the
+///     \c InstrumentationStack the caller passes to \c launchInstrumented ,
+///     which reuses it across launches and grows it when a launch needs more.
 /// \li <b>Per-wavefront instrumentation stack size</b> — \c perWaveSize above.
 ///     Set by the \c -luthier-instr-scratch-bytes-per-wave option; by default
 ///     it is large enough to spill every VGPR, AGPR and SGPR of one wavefront
-///     (see \c getPerWaveInstrStackSize ).
+///     (see \c InstrumentationStack ).
 /// \li <b>Original dispatch packet address</b> — the dispatch packet the app
 ///     sees: the prologue hands it to the app code in place of the
 ///     hardware-preloaded dispatch pointer, and it is the value the
@@ -86,13 +85,9 @@
 /// declares for it, using the values \c writeHiddenKernelArguments derives
 /// from the dispatch packet + queue.
 ///
-/// \c overrideWithInstrumented builds the buffer and the instrumentation
-/// stack, points the dispatch packet's \c kernarg_address at the former, and
-/// hands back an \c ExtendedKernargBuffer handle owning both. The caller MUST
-/// keep that handle alive until the dispatch completes; releasing early frees
-/// memory the device may still be reading. The typical pattern is to move the handle into the
-/// completion callback keyed on \c hsa_kernel_dispatch_packet_t::completion_signal
-/// and drop it there.
+/// \c launchInstrumented builds the buffer, points the dispatch packet's
+/// \c kernarg_address at it, submits the dispatch and frees the buffer once
+/// the dispatch has completed.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
 #define LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
@@ -105,6 +100,7 @@
 #include "luthier/Tooling/DevicePrintf.h"
 #include "luthier/Tooling/HiddenArgBuffers.h"
 #include "luthier/Tooling/HostcallHandler.h"
+#include "luthier/Tooling/InstrumentationStack.h"
 #include "luthier/Rocprofiler/ApiTableSnapshot.h"
 #include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
 #include "luthier/ToolCodeGen/Metadata.h"
@@ -118,6 +114,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseMapInfo.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/Support/AMDHSAKernelDescriptor.h>
 #include <llvm/Support/Error.h>
@@ -137,8 +134,6 @@ namespace luthier {
 namespace object {
 class AMDGCNObjectFile;
 } // namespace object
-
-class ExtendedKernargBuffer;
 
 /// \brief Loader for loading and caching instrumented copies of kernels
 class InstrumentedKernelLoaderAndLauncher {
@@ -184,7 +179,7 @@ public:
   /// Only the first code object loaded under a key must carry a kernel; later
   /// additions may carry none, in which case a symbol with a zero \c handle is
   /// returned. Whichever kernel the *first* code object carries stays the
-  /// instrumented kernel that \c overrideWithInstrumented substitutes into a
+  /// instrumented kernel that \c launchInstrumented substitutes into a
   /// dispatch — additions contribute code and globals without changing what
   /// runs.
   ///
@@ -229,24 +224,37 @@ public:
   llvm::Error unloadInstrumentedIfExists(
       const llvm::amdhsa::kernel_descriptor_t *OriginalKD, uint64_t Preset = 0);
 
-  /// Rewrite \p Packet 's <tt>kernel_object</tt> to the cached instrumented
-  /// variant for <tt>(Packet.kernel_object, Preset)</tt>, bump
-  /// <tt>private_segment_size</tt> to at least the cached value, allocate the
-  /// dispatch's instrumentation stack, allocate + fill the extended kernarg
-  /// buffer the instrumented kernel expects (see
-  /// \ref extended_kernarg_abi "Extended kernarg buffer ABI"), and point
+  /// \returns \c true iff an instrumented variant is cached for
+  /// <tt>(OriginalKD, Preset)</tt>, i.e. \c launchInstrumented can launch a
+  /// dispatch of \p OriginalKD .
+  bool isInstrumented(const llvm::amdhsa::kernel_descriptor_t *OriginalKD,
+                      uint64_t Preset = 0);
+
+  /// Launch the cached instrumented variant of \p Packet 's kernel in its
+  /// place, and wait for it to complete.
+  ///
+  /// Rewrites \p Packet 's <tt>kernel_object</tt> to the instrumented
+  /// variant cached for <tt>(Packet.kernel_object, Preset)</tt>, bumps
+  /// <tt>private_segment_size</tt> to at least the variant's, prepares
+  /// \p Stack for the dispatch (growing it if needed), allocates + fills the
+  /// extended kernarg buffer the instrumented kernel expects (see
+  /// \ref extended_kernarg_abi "Extended kernarg buffer ABI") and points
   /// \c Packet.kernarg_address at it.
   ///
-  /// The returned handle owns the extended kernarg buffer and the
-  /// instrumentation stack. The caller MUST
-  /// keep it alive until the dispatch completes; releasing while the device
-  /// may still be reading the buffer is undefined behaviour. Typical pattern:
-  /// move the handle into the completion callback for
-  /// \c Packet.completion_signal.
+  /// If \p Packet has no completion signal, one is created for the dispatch.
+  /// The packet is then submitted through \p PacketWriter, and
+  /// \p WhileRunning is called with the completion signal: it holds whatever
+  /// work the caller wants to do while the kernel runs, and may itself wait
+  /// on the signal. Once it returns, this waits for the dispatch to complete
+  /// (a signal value below the one it had at submission), destroys the
+  /// signal if it created it, and frees the extended kernarg buffer. An error
+  /// from \p WhileRunning is returned after that teardown.
   ///
-  /// \p Queue is the queue the dispatch is being pushed onto; the extended
-  /// buffer's \c HiddenPrivateBase and \c HiddenSharedBase slots are read
-  /// out of the queue's AMD extension apertures.
+  /// \p Stack must not back any other dispatch while this one runs; since
+  /// this only returns once the dispatch has completed, sequential launches
+  /// can share one. \p Queue is the queue the dispatch is pushed onto; the
+  /// extended buffer's \c HiddenPrivateBase and \c HiddenSharedBase slots
+  /// are read out of its AMD extension apertures.
   ///
   /// The variant is the kernel of the *first* code object loaded under the
   /// key; code objects added by later \c loadInstrumented calls never change
@@ -254,21 +262,22 @@ public:
   ///
   /// The extended buffer inherits the record's hostcall and heap buffers
   /// (if either was stood up for a constructor/destructor kernel and the
-  /// instrumented kernel also declares them). The record's buffers are sized
-  /// for a single wave; a many-wave instrumented dispatch that shares them
-  /// with a ctor/dtor kernel would over-subscribe. Hidden slots the
-  /// instrumented kernel declares but which the loader has not stood up a
-  /// buffer for are left zeroed — writeHiddenKernelArguments documents the
-  /// per-kind zero semantics.
-  llvm::Expected<ExtendedKernargBuffer>
-  overrideWithInstrumented(hsa_kernel_dispatch_packet_t &Packet,
-                           const hsa_queue_t &Queue, uint64_t Preset = 0);
+  /// instrumented kernel also declares them). Hidden slots the instrumented
+  /// kernel declares but which the loader has not stood up a buffer for are
+  /// left zeroed — writeHiddenKernelArguments documents the per-kind zero
+  /// semantics.
+  llvm::Error launchInstrumented(
+      hsa_kernel_dispatch_packet_t &Packet, const hsa_queue_t &Queue,
+      hsa_amd_queue_intercept_packet_writer PacketWriter,
+      InstrumentationStack &Stack,
+      llvm::function_ref<llvm::Error(hsa_signal_t)> WhileRunning,
+      uint64_t Preset = 0);
 
   /// Map an *instrumented* kernel descriptor back to the original application
   /// kernel descriptor it was built from, or \c nullptr when \p InstrumentedKD
   /// names no cached instrumented variant.
   ///
-  /// \c overrideWithInstrumented rewrites \c hsa_kernel_dispatch_packet_t
+  /// \c launchInstrumented rewrites \c hsa_kernel_dispatch_packet_t
   /// ::kernel_object in place, so anything that reads the dispatch packet
   /// *after* the override — most importantly \c PatchPCUsagesPass 's host
   /// callback, which runs mid-dispatch off the wave's own dispatch pointer —
@@ -377,7 +386,7 @@ protected:
       &Loader;
 
   /// Reader/writer lock: \c lookupGlobalVariable takes the reader lock;
-  /// every cache mutation path takes the writer lock. \c overrideWithInstrumented
+  /// every cache mutation path takes the writer lock. \c launchInstrumented
   /// takes the writer lock because it allocates the extended kernarg buffer
   /// out of an HSA kernarg region and needs a consistent view of the record
   /// while it does so.
@@ -451,7 +460,7 @@ protected:
     /// This code object's kernel, and \c std::nullopt if it carries none —
     /// only the first code object under a key is required to have one.
     /// \c loadInstrumented hands its \c Symbol back to the caller, and for the
-    /// first code object of an entry \c overrideWithInstrumented dispatches
+    /// first code object of an entry \c launchInstrumented dispatches
     /// off of it.
     std::optional<LoadedKernelInfo> Kernel;
     /// Agent the kernel runs on.
@@ -704,59 +713,6 @@ protected:
     const void *OrigDispatchPacket{nullptr};
   };
 
-  /// Everything about an agent that sizing and describing an instrumentation
-  /// stack needs, queried once per agent.
-  struct AgentInstrStackInfo {
-    /// Major version of the agent's GFX IP; selects the V# encoding.
-    unsigned GfxMajor{0};
-    /// True iff the agent runs the HSA full profile; sets the V#'s \c ATC bit
-    /// on gfx9, as ROCr does.
-    bool FullProfile{false};
-    /// Bytes per work-item needed to spill every VGPR, AGPR and SGPR of a
-    /// wavefront, plus the instrumentation stack's reserved slots.
-    uint32_t RegisterSpillBytesPerLane{0};
-    /// Coarse-grained device-local pool the stacks are allocated from.
-    hsa_amd_memory_pool_t Pool{};
-  };
-
-  /// Per-agent instrumentation stack info, keyed by agent handle. Guarded by
-  /// the writer lock.
-  llvm::DenseMap<uint64_t, AgentInstrStackInfo> AgentInstrStackInfos;
-
-  /// Returns (querying and caching it on first use) the instrumentation stack
-  /// info of \p Agent. Caller must hold the writer lock.
-  llvm::Expected<const AgentInstrStackInfo &>
-  getAgentInstrStackInfo(hsa_agent_t Agent);
-
-  /// \returns the per-wavefront instrumentation stack size, in bytes, of a
-  /// dispatch with wavefront size \p WaveSize on the agent described by
-  /// \p Info: the value of \c -luthier-instr-scratch-bytes-per-wave if it is
-  /// non-zero, otherwise <tt>Info.RegisterSpillBytesPerLane * WaveSize</tt>.
-  /// Errors if a user-set size is not a multiple of <tt>4 * WaveSize</tt>.
-  static llvm::Expected<uint32_t>
-  getPerWaveInstrStackSize(const AgentInstrStackInfo &Info, uint32_t WaveSize);
-
-  /// \returns the number of wavefronts launched by \p Packet with wavefront
-  /// size \p WaveSize, counted the way the instrumented kernel's prologue
-  /// indexes them: <tt>ceil(gx/wx) * ceil(gy/wy) * ceil(gz/wz) *
-  /// ceil(wx*wy*wz / WaveSize)</tt>. Errors on a zero grid or work-group size
-  /// and on overflow.
-  static llvm::Expected<uint64_t>
-  getNumWavesInDispatch(const hsa_kernel_dispatch_packet_t &Packet,
-                        uint32_t WaveSize);
-
-  /// Builds the swizzled buffer resource descriptor of an instrumentation
-  /// stack based at \p Base and \p NumRecords bytes long, for a dispatch with
-  /// wavefront size \p WaveSize on a GFX IP of major version \p GfxMajor .
-  /// Mirrors ROCr's \c AqlQueue::InitScratchSRD ; on gfx10+, where the CP
-  /// fills in the queue scratch descriptor's \c INDEX_STRIDE per dispatch,
-  /// it is set here from \p WaveSize instead.
-  static std::array<uint32_t, 4> buildInstrStackVSharp(unsigned GfxMajor,
-                                                       bool FullProfile,
-                                                       uint64_t Base,
-                                                       uint32_t NumRecords,
-                                                       uint32_t WaveSize);
-
   /// \returns \c true if \p Kernel declares a hidden argument of kind
   /// \p Kind, i.e. if the dispatch has to supply one.
   static bool declaresHiddenArg(const LoadedKernelInfo &Kernel,
@@ -851,93 +807,6 @@ protected:
   llvm::Error
   launchSingleWorkItemKernelAndWait(const InstrumentedRecord &Rec,
                                     const LoadedKernelInfo &Kernel);
-
-  /// Free an extended kernarg buffer \p Kernarg and instrumentation stack
-  /// \p InstrStack previously handed out by \c overrideWithInstrumented.
-  /// \p Kernarg must have been allocated from an agent kernarg region via
-  /// \c hsa_memory_allocate, and \p InstrStack from a memory pool via
-  /// \c hsa_amd_memory_pool_allocate; freeing something else is undefined
-  /// behaviour. A null pointer is a no-op. Thread-safe because the HSA frees
-  /// are; called by \c ExtendedKernargBuffer 's destructor / \c release
-  /// without any lock on the loader.
-  llvm::Error releaseExtendedKernargBuffer(void *Kernarg, void *InstrStack);
-
-  friend class ExtendedKernargBuffer;
-};
-
-/// Owns an extended kernarg buffer and the instrumentation stack built by
-/// \c InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented for one
-/// launch (see \ref extended_kernarg_abi "Extended kernarg buffer ABI").
-/// Move-only. On destruction — or on an explicit \c release call — both are
-/// returned to HSA. Idempotent: a default-constructed or already-released handle
-/// releases nothing.
-///
-/// The caller MUST keep this handle alive until the dispatch it backs has
-/// completed. Releasing while the device is still reading the buffer is
-/// undefined behaviour, and one that HSA cannot detect for the loader.
-class ExtendedKernargBuffer {
-public:
-  ExtendedKernargBuffer() = default;
-  ExtendedKernargBuffer(const ExtendedKernargBuffer &) = delete;
-  ExtendedKernargBuffer &operator=(const ExtendedKernargBuffer &) = delete;
-
-  ExtendedKernargBuffer(ExtendedKernargBuffer &&Other) noexcept
-      : Owner(Other.Owner), Ptr(Other.Ptr), InstrStackPtr(Other.InstrStackPtr) {
-    Other.Owner = nullptr;
-    Other.Ptr = nullptr;
-    Other.InstrStackPtr = nullptr;
-  }
-  ExtendedKernargBuffer &operator=(ExtendedKernargBuffer &&Other) noexcept {
-    if (this != &Other) {
-      llvm::consumeError(release());
-      Owner = Other.Owner;
-      Ptr = Other.Ptr;
-      InstrStackPtr = Other.InstrStackPtr;
-      Other.Owner = nullptr;
-      Other.Ptr = nullptr;
-      Other.InstrStackPtr = nullptr;
-    }
-    return *this;
-  }
-
-  ~ExtendedKernargBuffer() { llvm::consumeError(release()); }
-
-  /// Device-visible pointer that was written to
-  /// \c hsa_kernel_dispatch_packet_t::kernarg_address. Null when this
-  /// handle is empty.
-  void *getKernargAddress() const { return Ptr; }
-
-  /// Base address of the launch's instrumentation stack buffer. Null when
-  /// this handle is empty.
-  void *getInstrStackAddress() const { return InstrStackPtr; }
-
-  /// True iff this handle owns no buffer.
-  bool empty() const { return Ptr == nullptr; }
-
-  /// Return the buffer to HSA now. Idempotent; the handle is emptied
-  /// whether the underlying free succeeded or not, so a leftover error
-  /// from a failed free is surfaced once and only once.
-  llvm::Error release() {
-    if (Ptr == nullptr && InstrStackPtr == nullptr)
-      return llvm::Error::success();
-    void *P = Ptr;
-    void *S = InstrStackPtr;
-    InstrumentedKernelLoaderAndLauncher *O = Owner;
-    Ptr = nullptr;
-    InstrStackPtr = nullptr;
-    Owner = nullptr;
-    return O->releaseExtendedKernargBuffer(P, S);
-  }
-
-private:
-  friend class InstrumentedKernelLoaderAndLauncher;
-  ExtendedKernargBuffer(InstrumentedKernelLoaderAndLauncher *Owner, void *Ptr,
-                        void *InstrStackPtr)
-      : Owner(Owner), Ptr(Ptr), InstrStackPtr(InstrStackPtr) {}
-
-  InstrumentedKernelLoaderAndLauncher *Owner{nullptr};
-  void *Ptr{nullptr};
-  void *InstrStackPtr{nullptr};
 };
 
 /// \brief CRTP trait that adds an \c hsa_executable_destroy interceptor

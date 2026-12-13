@@ -47,6 +47,63 @@ public:
     uint64_t FnHandleAddr;
   };
 
+  /// \name Segmented layout of \c EntryPointToTraceFunctionAddrMap
+  ///
+  /// The runtime table is an append-only array of entries split into
+  /// \c MapNumSegments segments that are allocated on demand and never moved
+  /// or freed while the table is live. Segment \c k holds
+  /// <tt>16 << k</tt> entries and starts at global index
+  /// <tt>16 * (2^k - 1)</tt>, so a global index maps to a
+  /// <tt>(segment, offset)</tt> pair with a single count-leading-zeros.
+  ///
+  /// Because entries never move, readers need no lock: they acquire-load the
+  /// live entry count and scan below it. The only writer is the
+  /// \c initEntryPointToTraceFunctionAddrMap ctor of a loaded code object,
+  /// which the host serializes (it only loads a device function from the
+  /// serialized miss callback, and a kernel's own ctor runs before the
+  /// kernel is ever dispatched). The writer stores the entries, then
+  /// release-stores the count.
+  /// @{
+  static constexpr unsigned MapSegmentBaseLog2 = 4;
+  static constexpr unsigned MapNumSegments = 24;
+
+  static constexpr unsigned getMapSegment(uint32_t Idx) {
+    return 31u - static_cast<unsigned>(
+                     __builtin_clz((Idx >> MapSegmentBaseLog2) + 1u));
+  }
+
+  static constexpr uint32_t getMapSegmentStart(unsigned Seg) {
+    return ((1u << Seg) - 1u) << MapSegmentBaseLog2;
+  }
+
+  static constexpr uint32_t getMapSegmentCapacity(unsigned Seg) {
+    return 1u << (Seg + MapSegmentBaseLog2);
+  }
+  /// @}
+
+  /// \name Device-side hash index over the runtime table
+  ///
+  /// Waves resolve a trace address through a fixed-capacity open-addressing
+  /// index (linear probing, \c TraceAddr == 0 marks an empty slot) instead of
+  /// scanning the segmented log. The single writer stores a slot's
+  /// \c FnHandleAddr before its \c TraceAddr and publishes both through the
+  /// release store of the table's size; a reader that sees a key whose value
+  /// still reads 0 treats it as a miss and lets the host resolve it. Bit 0 of
+  /// a stored \c FnHandleAddr flags an entry appended after the enclosing
+  /// kernel's own seed (code loaded while waves may run, so a hit on it needs
+  /// an instruction-cache invalidation). Entries that do not fit in a full
+  /// index stay in the log and are served by the host.
+  /// @{
+  static constexpr unsigned MapHashLog2 = 12;
+  static constexpr uint32_t MapHashCapacity = 1u << MapHashLog2;
+  static constexpr uint64_t MapHashDynamicBit = 1;
+
+  static constexpr uint32_t getMapHashSlot(uint64_t TraceAddr) {
+    return static_cast<uint32_t>(((TraceAddr >> 2) * 0x9E3779B97F4A7C15ull) >>
+                                 (64 - MapHashLog2));
+  }
+  /// @}
+
   /// Signature of the host callback. Matches the argument layout the AMD
   /// hostcall \c FUNCTION_CALL service uses: \p Out is a 2-word out
   /// buffer, \p In is a 7-word in buffer.
@@ -57,21 +114,17 @@ public:
   ///              \c __builtin_amdgcn_dispatch_ptr) — disambiguates
   ///              simultaneous dispatches when the pass's loaded modules
   ///              collide;
-  ///   \c In[2] — address of \c Parser::EntryPointToTraceFunctionAddrMap (a
-  ///              \c EntryPointTraceFunctionEntry**), so the callback can grow
-  ///              / replace the pointer if the table needs reallocating;
-  ///   \c In[3] — address of \c Parser::EntryPointToTraceFunctionAddrMapSize
-  ///              (a \c uint32_t*), so the callback can advance the
-  ///              live-entry count after appending;
-  ///   \c In[4] — address of \c Parser::EntryPointToTraceFunctionAddrMapMaxSize
-  ///              (a \c uint32_t*), so the callback knows when it has to
-  ///              reallocate the underlying array;
+  ///   \c In[2] — address of \c EntryPointToTraceFunctionAddrMapSegments (an
+  ///              \c EntryPointTraceFunctionEntry*[MapNumSegments]);
+  ///   \c In[3] — address of \c EntryPointToTraceFunctionAddrMapSize
+  ///              (a \c uint32_t*), the published live-entry count;
   ///   \c Out[0] — resolved LLVM \c Function's handle address the device
   ///              should jump to.
   ///
-  /// The device-side spinlock \c Parser::EntryPointToTraceFunctionAddrMapLock
-  /// is held across the whole hostcall — the callback is safe to read and
-  /// mutate all three of the above without acquiring anything itself.
+  /// No device-side lock is held across the hostcall. Many waves may miss
+  /// on the same address concurrently; the callback must be serialized and
+  /// re-check the table before instrumenting, so only the first miss loads
+  /// the device function and the rest are served from the table.
   using TargetAddressHostResolverFn = void (*)(uint64_t Out[2],
                                                const uint64_t In[7]);
 

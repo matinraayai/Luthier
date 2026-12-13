@@ -73,6 +73,10 @@
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "luthier-instr-counter-tool"
 
+/// TEMPORARY (profiling): hard-coded; 1 sets MODE.DISABLE_PERF at the entry of
+/// every instrumented kernel.
+#define LUTHIER_PERF_OFF_AT_KERNEL_START 1
+
 struct InstrCountTool
     : public luthier::Tool<InstrCountTool, llvm::MachineFunction> {
   using Tool::Tool;
@@ -92,6 +96,10 @@ struct InstrCountTool
   /// Used to count the number of scalar instructions (i.e.,
   /// instructions that execute regardless of the execute mask).
   __attribute__((device, used)) static void countInstructionsScalar();
+
+  /// TEMPORARY (profiling): sets MODE.DISABLE_PERF so the wave's SQ perf
+  /// counters stay off until a profiled region turns them back on.
+  __attribute__((device, used)) static void disablePerfCounters();
 
   /// Per-tool CLI options. 
   struct Options {
@@ -141,6 +149,10 @@ struct InstrCountTool
   /// only as single instrumented kernel is using the \c Counter buffer 
   /// at the same time.
   std::recursive_mutex Mutex;
+
+  /// Instrumentation stack reused across every instrumented launch; created
+  /// on the first one, once HSA is up.
+  std::unique_ptr<luthier::InstrumentationStack> InstrStack;
 
   /// Number of kernels dispatched so far.
   uint32_t NumKernelLaunched = 0;
@@ -192,6 +204,11 @@ InstrCountTool::countInstructionsVector(bool CountWaveFrontLevel) {
 
 __attribute__((device, used)) void InstrCountTool::countInstructionsScalar() {
   atomicAdd(&InstrCountTool::Counter, 1ULL);
+}
+
+__attribute__((device, used)) void InstrCountTool::disablePerfCounters() {
+  // hwreg(HW_REG_MODE, 26, 1) = MODE.DISABLE_PERF on GFX9.
+  __builtin_amdgcn_s_setreg(1 | (26 << 6) | (0 << 11), 1);
 }
 
 
@@ -272,6 +289,17 @@ InstrCountTool::run(luthier::Prototype &P,
     unsigned StartIdx = NextInstrIdx;
     auto *CountWavefrontLevelConstVal = llvm::ConstantInt::getBool(
         IModule.getContext(), Opts.CountWavefrontLevel);
+    // TEMPORARY (profiling): turn the wave's SQ perf counters off at the very
+    // first instruction of the instrumented kernel.
+    if (LUTHIER_PERF_OFF_AT_KERNEL_START &&
+        MF.getFunction().getCallingConv() ==
+            llvm::CallingConv::AMDGPU_KERNEL &&
+        !MF.empty() && !MF.front().empty()) {
+      LUTHIER_REPORT_FATAL_ON_ERROR(this->createInjectedPayload(
+          reinterpret_cast<const void *>(
+              &InstrCountTool::disablePerfCounters),
+          P, PAM, MF.front().front(), llvm::ArrayRef<luthier::PayloadArg>{}));
+    }
     for (auto &MBB : MF) {
       for (auto &MI : MBB) {
         unsigned I = NextInstrIdx++;
@@ -343,71 +371,56 @@ void InstrCountTool::onPackets(
         reinterpret_cast<const llvm::amdhsa::kernel_descriptor_t *>(
             DispatchPacket->kernel_object);
 
-    bool MustDestroySignalAfterLaunch = false;
-    if (DispatchPacket->completion_signal.handle == 0) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
-              0, 0, nullptr, 0, &DispatchPacket->completion_signal),
-          "Failed to create a signal for the dispatch packet."));
-      MustDestroySignalAfterLaunch = true;
-    }
-    const hsa_signal_value_t SignalValue =
-        Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
-            DispatchPacket->completion_signal);
-
-    // Kept alive across the dispatch — the launcher builds the extended
-    // kernarg buffer inside the override, and freeing it before the wave
-    // reads it would fault. Default-constructed handle is a no-op when the
-    // override is skipped.
-    luthier::ExtendedKernargBuffer KernargBuf;
     if (ActiveRegion) {
-
-      // If the (kernel_object, preset) pair isn't already cached, run the
-      // pipeline and load the resulting relocatable into the launcher.
-      // overrideWithInstrumented succeeds iff the cache has the variant.
+      // Instrument and load the kernel on its first dispatch.
       const auto *KD = OriginalKD;
-      // Probe the cache; on miss, run the pipeline + load and re-try the
-      // override. The probe Error MUST be bound to a local so its
-      // destructor doesn't trip the unhandled-error abort.
-      auto FirstTry =
-          this->overrideWithInstrumented(*DispatchPacket, Queue, /*Preset=*/0);
-      if (!FirstTry) {
-        llvm::consumeError(FirstTry.takeError());
+      if (!this->isInstrumented(KD, 0)) {
         std::unique_ptr<llvm::MemoryBuffer> ObjBuf;
         LUTHIER_REPORT_FATAL_ON_ERROR(
             this->runInstrumentationPipelineForDispatch(*KD).moveInto(ObjBuf));
         LUTHIER_REPORT_FATAL_ON_ERROR(
             this->loadInstrumented(std::move(ObjBuf), KD, 0).takeError());
-        auto Retry =
-            this->overrideWithInstrumented(*DispatchPacket, Queue, 0);
-        LUTHIER_REPORT_FATAL_ON_ERROR(Retry.takeError());
-        KernargBuf = std::move(*Retry);
-      } else {
-        KernargBuf = std::move(*FirstTry);
       }
-    }
-
-    auto T1 = std::chrono::high_resolution_clock::now();
-    constexpr auto Timeout =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::seconds{300})
-            .count();
-    PacketWriter(DispatchPacket, 1);
-
-    const hsa_signal_value_t CurrentSignal =
-        Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
-            DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
-            SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
-    if (CurrentSignal >= SignalValue)
-      llvm::report_fatal_error(
-          llvm::formatv("Wait timeout reached for signal handle {0:x}",
-                        DispatchPacket->completion_signal.handle));
-
-    if (MustDestroySignalAfterLaunch) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
-              DispatchPacket->completion_signal),
-          "Failed to destroy the dispatch packet's completion signal."));
+      if (!InstrStack) {
+        llvm::Error StackErr = llvm::Error::success();
+        InstrStack = std::make_unique<luthier::InstrumentationStack>(
+            *::CoreApiSnapshot, *::AmdExtSnapshot, StackErr);
+        LUTHIER_REPORT_FATAL_ON_ERROR(std::move(StackErr));
+      }
+      LUTHIER_REPORT_FATAL_ON_ERROR(this->launchInstrumented(
+          *DispatchPacket, Queue, PacketWriter, *InstrStack,
+          [](hsa_signal_t) { return llvm::Error::success(); }));
+    } else {
+      bool MustDestroySignalAfterLaunch = false;
+      if (DispatchPacket->completion_signal.handle == 0) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
+            AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
+                0, 0, nullptr, 0, &DispatchPacket->completion_signal),
+            "Failed to create a signal for the dispatch packet."));
+        MustDestroySignalAfterLaunch = true;
+      }
+      const hsa_signal_value_t SignalValue =
+          Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
+              DispatchPacket->completion_signal);
+      constexpr auto Timeout =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::seconds{300})
+              .count();
+      PacketWriter(DispatchPacket, 1);
+      const hsa_signal_value_t CurrentSignal =
+          Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
+              DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
+              SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
+      if (CurrentSignal >= SignalValue)
+        llvm::report_fatal_error(
+            llvm::formatv("Wait timeout reached for signal handle {0:x}",
+                          DispatchPacket->completion_signal.handle));
+      if (MustDestroySignalAfterLaunch) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
+            Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
+                DispatchPacket->completion_signal),
+            "Failed to destroy the dispatch packet's completion signal."));
+      }
     }
 
     // Read Counter back from the device and accumulate. Counter is now
@@ -454,7 +467,6 @@ void InstrCountTool::onPackets(
       }
     }
 
-    (void)T1;
     NumKernelLaunched++;
   }
 }
