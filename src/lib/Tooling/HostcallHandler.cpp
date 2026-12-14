@@ -307,13 +307,18 @@ void HostcallBuffer::handlePayload(uint32_t Service, uint64_t *Slot) {
     std::memcpy(Slot, Output, sizeof(Output));
     return;
   }
-  case HOSTCALL_SERVICE_PRINTF:
+  case HOSTCALL_SERVICE_PRINTF: {
+    // The state may be shared with a buffer another listener drains.
+    std::lock_guard<std::mutex> Lock(Services->Mutex);
     if (llvm::Error Err = Services->Messages.handlePayload(Service, Slot))
       reportServiceError(std::move(Err));
     return;
-  case HOSTCALL_SERVICE_DEVMEM:
+  }
+  case HOSTCALL_SERVICE_DEVMEM: {
+    std::lock_guard<std::mutex> Lock(Services->Mutex);
     handleDeviceMemoryRequest(Slot);
     return;
+  }
   default:
     reportServiceError(LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
         "Luthier does not implement hostcall service {0}", Service)));
@@ -403,7 +408,14 @@ llvm::Expected<std::unique_ptr<HostcallBufferAllocation>>
 HostcallBufferAllocation::create(
     const hsa::ApiTableContainer<::CoreApiTable> &CoreApi,
     const hsa::ApiTableContainer<::AmdExtTable> &AmdExt, hsa_agent_t Agent,
-    uint32_t NumWaves) {
+    uint32_t NumWaves, std::shared_ptr<HostcallServiceState> SharedServices) {
+  LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
+      !SharedServices || SharedServices->Agent.handle == Agent.handle,
+      llvm::formatv("A hostcall buffer for agent {0:x} cannot share the "
+                    "service state of agent {1:x}: device memory is allocated "
+                    "and made accessible per agent",
+                    Agent.handle,
+                    SharedServices ? SharedServices->Agent.handle : 0)));
   // The free stack needs at least two packets, and a power-of-two count keeps
   // the index mask exact.
   const uint32_t NumPackets = static_cast<uint32_t>(
@@ -449,8 +461,11 @@ HostcallBufferAllocation::create(
 
   std::memset(*AllocOrErr, 0, Size);
 
-  auto Services = std::make_unique<HostcallServiceState>(
-      AmdExt, Agent, **DeviceMemoryPoolOrErr, *DeviceMemoryAlignmentOrErr);
+  std::shared_ptr<HostcallServiceState> Services =
+      SharedServices ? std::move(SharedServices)
+                     : std::make_shared<HostcallServiceState>(
+                           AmdExt, Agent, **DeviceMemoryPoolOrErr,
+                           *DeviceMemoryAlignmentOrErr);
   auto *Buffer = static_cast<HostcallBuffer *>(*AllocOrErr);
   if (llvm::Error Err = Buffer->initialize(NumPackets, *Services))
     return Fail(std::move(Err));
@@ -467,15 +482,19 @@ HostcallBufferAllocation::create(
 HostcallBufferAllocation::~HostcallBufferAllocation() {
   if (Buffer == nullptr)
     return;
-  // Reclaim whatever the kernel allocated through the device-memory service
-  // and never freed; nothing else knows about those blocks.
-  if (Services) {
-    for (const auto &[Address, PoolAllocation] : Services->DeviceAllocations)
-      llvm::consumeError(hsa::memoryPoolFree(AmdExt, PoolAllocation));
-    Services->DeviceAllocations.clear();
-  }
+  // Device memory the kernels leaked through the device-memory service is
+  // reclaimed by the service state itself, once the last buffer sharing it
+  // goes away (see ~HostcallServiceState).
   llvm::consumeError(hsa::memoryPoolFree(AmdExt, Buffer));
   Buffer = nullptr;
+}
+
+HostcallServiceState::~HostcallServiceState() {
+  // Every buffer sharing this state is gone, and with it every listener that
+  // could still be answering through it, so no lock is needed.
+  for (const auto &[Address, PoolAllocation] : DeviceAllocations)
+    llvm::consumeError(hsa::memoryPoolFree(AmdExt, PoolAllocation));
+  DeviceAllocations.clear();
 }
 
 //===----------------------------------------------------------------------===//
