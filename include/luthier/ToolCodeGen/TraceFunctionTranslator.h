@@ -294,6 +294,21 @@ class TraceFunctionTranslator {
   /// function has been translated
   llvm::SmallVector<ToBeFixedRegValuePhiInfo> ToBeFixedPhis{};
 
+  /// Maps each placeholder PHI to its position(s) in \c ToBeFixedPhis , so
+  /// the EXEC-check scaffolding in \c translate does not rescan the whole
+  /// list once per hoisted PHI (cubic in function size). Only valid while
+  /// \c ToBeFixedPhis is append-only, i.e. until \c fixupPhis starts popping
+  /// it; brought up to date by \c syncToBeFixedPhiIndex .
+  llvm::DenseMap<const llvm::PHINode *, llvm::SmallVector<unsigned, 1>>
+      ToBeFixedPhiIndex{};
+
+  /// Number of leading \c ToBeFixedPhis entries already in
+  /// \c ToBeFixedPhiIndex
+  unsigned ToBeFixedPhiIndexedCount{0};
+
+  /// Indexes the \c ToBeFixedPhis entries appended since the last call
+  void syncToBeFixedPhiIndex();
+
   /// Per-basic block register file value mapping; This is updated every
   /// time a single register/file is read/written to
   BBStateMap VM{};

@@ -2540,11 +2540,12 @@ void TraceFunctionTranslator::translate() {
     /// Hoist any placeholder PHI nodes from BodyBB to CheckBB. After the
     /// redirect, CheckBB's IR predecessors are exactly the vector MBB's
     /// MIR predecessor IR BBs
+    syncToBeFixedPhiIndex();
     while (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&BodyBB->front())) {
       Phi->moveBefore(*CheckBB, CheckBB->begin());
-      for (auto &TBF : ToBeFixedPhis)
-        if (TBF.Phi == Phi)
-          TBF.BB = CheckBB;
+      if (auto It = ToBeFixedPhiIndex.find(Phi); It != ToBeFixedPhiIndex.end())
+        for (unsigned Idx : It->second)
+          ToBeFixedPhis[Idx].BB = CheckBB;
     }
 
     /// Initialize the CheckBB and SkipBB's VMs
@@ -2614,6 +2615,20 @@ void TraceFunctionTranslator::translate() {
   LLVM_DEBUG(luthier::dbgs()
              << "[TraceFunctionTranslator] Translation complete for '"
              << F.getName() << "': " << F.size() << " basic blocks\n");
+}
+
+void TraceFunctionTranslator::syncToBeFixedPhiIndex() {
+  // The index assumes append-only growth; if entries were popped since it
+  // was built (fixupPhis), rebuild it from scratch.
+  if (ToBeFixedPhis.size() < ToBeFixedPhiIndexedCount) {
+    ToBeFixedPhiIndex.clear();
+    ToBeFixedPhiIndexedCount = 0;
+  }
+  for (unsigned I = ToBeFixedPhiIndexedCount, E = ToBeFixedPhis.size(); I < E;
+       ++I)
+    if (const llvm::PHINode *Phi = ToBeFixedPhis[I].Phi)
+      ToBeFixedPhiIndex[Phi].push_back(I);
+  ToBeFixedPhiIndexedCount = ToBeFixedPhis.size();
 }
 
 void TraceFunctionTranslator::emitExecPredicateCheck(llvm::BasicBlock *CheckBB,
@@ -2701,10 +2716,19 @@ void TraceFunctionTranslator::emitExecPredicateCheck(llvm::BasicBlock *CheckBB,
   /// and exit-state of CheckBB for its register slice, since CheckBB
   /// does not mutate any tracked physical register. \c SkipBB is
   /// intentionally never populated in the shadow.
+  ///
+  /// The entries are found through \c ToBeFixedPhiIndex from CheckBB's own
+  /// PHIs rather than by scanning all of \c ToBeFixedPhis (this runs once
+  /// per vector MBB), and visited in \c ToBeFixedPhis order as before.
   auto &CheckShadow = ExitStateShadow[CheckBB];
-  for (const auto &TBF : ToBeFixedPhis) {
-    if (!TBF.Phi || TBF.Phi->getParent() != CheckBB)
-      continue;
+  syncToBeFixedPhiIndex();
+  llvm::SmallVector<unsigned, 32> CheckTBFs;
+  for (const llvm::PHINode &Phi : CheckBB->phis())
+    if (auto It = ToBeFixedPhiIndex.find(&Phi); It != ToBeFixedPhiIndex.end())
+      CheckTBFs.append(It->second.begin(), It->second.end());
+  llvm::sort(CheckTBFs);
+  for (unsigned Idx : CheckTBFs) {
+    const auto &TBF = ToBeFixedPhis[Idx];
     CheckShadow[TBF.RegKey].emplace_back(TBF.Phi->getType(),
                                          llvm::WeakTrackingVH(TBF.Phi));
   }
