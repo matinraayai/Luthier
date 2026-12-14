@@ -490,6 +490,21 @@ protected:
     /// when the matching destructor frees it, and the service tracks those
     /// allocations here.
     std::unique_ptr<HostcallBufferAllocation> HostcallBufferAlloc;
+    /// Hostcall buffer handed to this record's init/fini (constructor and
+    /// destructor) dispatches instead of \c HostcallBufferAlloc , drained by
+    /// the loader's dedicated init/fini listener. It shares
+    /// \c HostcallBufferAlloc 's service state, since both feed the same
+    /// device heap.
+    ///
+    /// Kept apart because an init kernel can be dispatched from inside a
+    /// hostcall: the runtime PC-patch resolver loads a device function's code
+    /// object, and runs its constructor, while answering an instrumented
+    /// wave's miss on the instrumentation listener's thread. A constructor
+    /// that reaches the device-memory service (any \c malloc that needs a new
+    /// slab) through \c HostcallBufferAlloc would wait on that same, blocked
+    /// thread forever. \c nullptr when the record has no init/fini kernel or
+    /// no hostcall buffer.
+    std::unique_ptr<HostcallBufferAllocation> InitFiniHostcallBufferAlloc;
     /// Heap backing device-side \c malloc for this record's constructor and
     /// destructor kernels, if either declares a \c hidden_heap_v1 argument;
     /// \c nullptr otherwise. Record-scoped for the same reason the hostcall
@@ -554,11 +569,27 @@ protected:
   /// Cached \c HSA_AMD_SYSTEM_INFO_SVM_SUPPORTED query result.
   std::optional<bool> HmmSupportedCache;
 
-  /// Answers the hostcall requests made by every kernel this loader
-  /// dispatches. One listener serves every record, and it is only stood up —
-  /// thread and all — once a kernel that can actually make a hostcall is
+  /// Which of the loader's two hostcall listeners a buffer is drained by.
+  enum class HostcallListenerKind {
+    /// Instrumented kernels and their injected payloads, including the
+    /// runtime PC-patch resolver, whose handler can block on an init kernel.
+    Instrumentation,
+    /// Init/fini (global constructor/destructor) kernels the loader
+    /// dispatches itself.
+    InitFini,
+  };
+
+  /// Answers the hostcall requests made by the instrumented kernels this
+  /// loader dispatches. One listener serves every record, and it is only stood
+  /// up — thread and all — once a kernel that can actually make a hostcall is
   /// about to run.
   std::unique_ptr<HostcallListener> Listener;
+
+  /// Answers the hostcall requests made by init/fini kernels, on its own
+  /// thread, so that an init kernel dispatched from within a hostcall the
+  /// instrumentation listener is answering still gets served. See
+  /// \c InstrumentedRecord::InitFiniHostcallBufferAlloc .
+  std::unique_ptr<HostcallListener> InitFiniListener;
 
   /// Destroy every code object of the entry pointed to by \p It — in reverse
   /// load order, since a later one is bound against the globals of the earlier
@@ -764,20 +795,29 @@ protected:
       const hsa_kernel_dispatch_packet_t &Packet, const hsa_queue_t &Queue,
       const HiddenArgBufferAddresses &Buffers);
 
-  /// Returns the loader's hostcall listener, starting it (and its thread) if
-  /// this is the first kernel that needs one. Caller must hold the writer
-  /// lock.
-  llvm::Expected<HostcallListener *> getOrCreateHostcallListener();
+  /// Returns the loader's hostcall listener of kind \p Kind, starting it (and
+  /// its thread) if this is the first buffer that needs one. Caller must hold
+  /// the writer lock.
+  llvm::Expected<HostcallListener *>
+  getOrCreateHostcallListener(HostcallListenerKind Kind);
 
-  /// Allocates a hostcall buffer for \p Agent, sized for a single-wave
-  /// dispatch, and registers it with the loader's listener so packets pushed
-  /// onto it are answered. Caller must hold the writer lock.
+  /// Allocates a hostcall buffer for \p Agent able to serve \p NumWaves waves
+  /// at once, and registers it with the listener of kind \p Kind so packets
+  /// pushed onto it are answered. If \p SharedServices is non-null the buffer
+  /// answers through it rather than a fresh service state. Caller must hold
+  /// the writer lock.
   llvm::Expected<std::unique_ptr<HostcallBufferAllocation>>
-  createAndRegisterHostcallBuffer(hsa_agent_t Agent);
+  createAndRegisterHostcallBuffer(
+      hsa_agent_t Agent, HostcallListenerKind Kind, uint32_t NumWaves,
+      std::shared_ptr<HostcallServiceState> SharedServices = nullptr);
 
-  /// Deregisters \p Buffer from the loader's listener, so that it can be
-  /// freed without the listener still walking it.
-  void unregisterHostcallBuffer(HostcallBufferAllocation &Buffer);
+  /// Deregisters \p Buffer from the listener of kind \p Kind , so that it can
+  /// be freed without the listener still walking it.
+  void unregisterHostcallBuffer(HostcallBufferAllocation &Buffer,
+                                HostcallListenerKind Kind);
+
+  /// Deregisters and frees both of \p Rec 's hostcall buffers.
+  void releaseHostcallBuffers(InstrumentedRecord &Rec);
 
   /// Synchronously dispatches \p Kernel over a single work-item on
   /// <tt>Rec.Agent</tt> using a private queue, and blocks until it completes.

@@ -194,13 +194,10 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::eraseCodeObjectLocked(
                          launchSingleWorkItemKernelAndWait(R, *R.DtorKernel));
 
   // Now that the destructor has had its chance to release whatever the
-  // constructor allocated, stop listening on the hostcall buffer and free it
-  // — along with the heap and any device memory the kernels leaked through
-  // the device-memory service.
-  if (R.HostcallBufferAlloc) {
-    unregisterHostcallBuffer(*R.HostcallBufferAlloc);
-    R.HostcallBufferAlloc.reset();
-  }
+  // constructor allocated, stop listening on the hostcall buffers and free
+  // them — along with the heap and any device memory the kernels leaked
+  // through the device-memory service.
+  releaseHostcallBuffers(R);
   R.HeapBuffer.reset();
 
   // Executable first (releases its references into the reader's host
@@ -1116,19 +1113,34 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
 
   if (AnyRecordKernelDeclares(
           amdgpu::hsamd::ValueKind::HiddenHostcallBuffer)) {
-    auto HostcallBufferOrErr = createAndRegisterHostcallBuffer(Agent);
+    // User kernels can have many waves in flight; size for 2048 to avoid
+    // hostcall deadlocks when every wave issues a printf.
+    auto HostcallBufferOrErr = createAndRegisterHostcallBuffer(
+        Agent, HostcallListenerKind::Instrumentation, /*NumWaves=*/2048);
     if (!HostcallBufferOrErr)
       return Fail(HostcallBufferOrErr.takeError());
     Rec.HostcallBufferAlloc = std::move(*HostcallBufferOrErr);
+
+    // Init/fini kernels get a buffer of their own on the init/fini listener,
+    // sharing the service state (and so the device-memory bookkeeping) of the
+    // one above. They run as a single work-item, so one wave's worth of
+    // packets is enough.
+    if (CtorKernelOrErr->has_value() || Rec.DtorKernel) {
+      auto InitFiniBufferOrErr = createAndRegisterHostcallBuffer(
+          Agent, HostcallListenerKind::InitFini, /*NumWaves=*/1,
+          Rec.HostcallBufferAlloc->getServiceState());
+      if (!InitFiniBufferOrErr) {
+        releaseHostcallBuffers(Rec);
+        return Fail(InitFiniBufferOrErr.takeError());
+      }
+      Rec.InitFiniHostcallBufferAlloc = std::move(*InitFiniBufferOrErr);
+    }
   }
 
   // From here on the record owns resources that Fail() does not know how to
   // release, so unwind them explicitly before handing the error back.
   auto FailWithRecord = [&](llvm::Error E) -> llvm::Error {
-    if (Rec.HostcallBufferAlloc) {
-      unregisterHostcallBuffer(*Rec.HostcallBufferAlloc);
-      Rec.HostcallBufferAlloc.reset();
-    }
+    releaseHostcallBuffers(Rec);
     Rec.HeapBuffer.reset();
     return Fail(std::move(E));
   };
@@ -1330,8 +1342,22 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
             "The instrumented device-function code object carries a global "
             "constructor, but no enclosing-kernel record owns the runtime "
             "resolver table it has to publish into"));
-      if (auto Err = launchSingleWorkItemKernelAndWait(
-              ParentCodeObjects->front(), **CtorKernelOrErr))
+      InstrumentedRecord &Parent = ParentCodeObjects->front();
+      // This runs on the instrumentation listener's thread when it services a
+      // resolver miss, so the constructor must not submit its hostcalls to the
+      // buffer that thread drains. A parent with no init/fini kernel of its
+      // own never got an init/fini buffer; give it one now, sharing its
+      // service state like the load-time one would.
+      if (Parent.HostcallBufferAlloc && !Parent.InitFiniHostcallBufferAlloc) {
+        auto InitFiniBufferOrErr = createAndRegisterHostcallBuffer(
+            Agent, HostcallListenerKind::InitFini, /*NumWaves=*/1,
+            Parent.HostcallBufferAlloc->getServiceState());
+        if (!InitFiniBufferOrErr)
+          return Fail(InitFiniBufferOrErr.takeError());
+        Parent.InitFiniHostcallBufferAlloc = std::move(*InitFiniBufferOrErr);
+      }
+      if (auto Err =
+              launchSingleWorkItemKernelAndWait(Parent, **CtorKernelOrErr))
         return Fail(std::move(Err));
     }
   }
@@ -1654,25 +1680,28 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::writeHiddenKernelArguments(
 //===----------------------------------------------------------------------===//
 
 llvm::Expected<HostcallListener *>
-InstrumentedKernelLoaderAndLauncher::getOrCreateHostcallListener() {
-  if (!Listener) {
+InstrumentedKernelLoaderAndLauncher::getOrCreateHostcallListener(
+    HostcallListenerKind Kind) {
+  std::unique_ptr<HostcallListener> &L =
+      Kind == HostcallListenerKind::InitFini ? InitFiniListener : Listener;
+  if (!L) {
     auto ListenerOrErr = HostcallListener::create(CoreApi.getTable());
     LUTHIER_RETURN_ON_ERROR(ListenerOrErr.takeError());
-    Listener = std::move(*ListenerOrErr);
+    L = std::move(*ListenerOrErr);
   }
-  return Listener.get();
+  return L.get();
 }
 
 llvm::Expected<std::unique_ptr<HostcallBufferAllocation>>
 InstrumentedKernelLoaderAndLauncher::createAndRegisterHostcallBuffer(
-    const hsa_agent_t Agent) {
-  auto ListenerOrErr = getOrCreateHostcallListener();
+    const hsa_agent_t Agent, HostcallListenerKind Kind, uint32_t NumWaves,
+    std::shared_ptr<HostcallServiceState> SharedServices) {
+  auto ListenerOrErr = getOrCreateHostcallListener(Kind);
   LUTHIER_RETURN_ON_ERROR(ListenerOrErr.takeError());
 
-  // User kernels can have many waves in flight; size for 2048 to avoid
-  // hostcall deadlocks when every wave issues a printf.
   auto BufferOrErr = HostcallBufferAllocation::create(
-      CoreApi.getTable(), AmdExt.getTable(), Agent, /*NumWaves=*/2048);
+      CoreApi.getTable(), AmdExt.getTable(), Agent, NumWaves,
+      std::move(SharedServices));
   LUTHIER_RETURN_ON_ERROR(BufferOrErr.takeError());
 
   (*ListenerOrErr)->addBuffer((*BufferOrErr)->getBuffer());
@@ -1680,9 +1709,26 @@ InstrumentedKernelLoaderAndLauncher::createAndRegisterHostcallBuffer(
 }
 
 void InstrumentedKernelLoaderAndLauncher::unregisterHostcallBuffer(
-    HostcallBufferAllocation &Buffer) {
-  if (Listener)
-    Listener->removeBuffer(Buffer.getBuffer());
+    HostcallBufferAllocation &Buffer, HostcallListenerKind Kind) {
+  const std::unique_ptr<HostcallListener> &L =
+      Kind == HostcallListenerKind::InitFini ? InitFiniListener : Listener;
+  if (L)
+    L->removeBuffer(Buffer.getBuffer());
+}
+
+void InstrumentedKernelLoaderAndLauncher::releaseHostcallBuffers(
+    InstrumentedRecord &Rec) {
+  // Stop both listeners walking the buffers before either is freed. The
+  // shared service state, and the device memory it still tracks, goes with
+  // whichever buffer is released last.
+  if (Rec.InitFiniHostcallBufferAlloc)
+    unregisterHostcallBuffer(*Rec.InitFiniHostcallBufferAlloc,
+                             HostcallListenerKind::InitFini);
+  if (Rec.HostcallBufferAlloc)
+    unregisterHostcallBuffer(*Rec.HostcallBufferAlloc,
+                             HostcallListenerKind::Instrumentation);
+  Rec.InitFiniHostcallBufferAlloc.reset();
+  Rec.HostcallBufferAlloc.reset();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1809,9 +1855,16 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
   };
 
   HiddenArgBufferAddresses Buffers;
+  // Init/fini kernels submit through the record's init/fini buffer, answered
+  // on their own listener thread: this dispatch may itself be running on the
+  // instrumentation listener's thread (the runtime PC-patch resolver loads a
+  // device function and runs its constructor from inside a hostcall), which
+  // could not answer it while blocked waiting below.
+  const HostcallBufferAllocation *HostcallBuffer =
+      Rec.InitFiniHostcallBufferAlloc ? Rec.InitFiniHostcallBufferAlloc.get()
+                                      : Rec.HostcallBufferAlloc.get();
   Buffers.HostcallBuffer =
-      Rec.HostcallBufferAlloc ? Rec.HostcallBufferAlloc->getDeviceVisibleAddress()
-                              : nullptr;
+      HostcallBuffer ? HostcallBuffer->getDeviceVisibleAddress() : nullptr;
   Buffers.Heap =
       Rec.HeapBuffer ? Rec.HeapBuffer->getDeviceVisibleAddress() : nullptr;
 

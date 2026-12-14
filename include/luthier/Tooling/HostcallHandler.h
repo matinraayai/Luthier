@@ -141,14 +141,33 @@ class HostcallBuffer;
 
 /// Host-side state the services need while answering packets, hung off the
 /// non-ABI tail of a \c HostcallBuffer so a handler can reach it from the
-/// packet alone. Only ever touched by the listener thread, except during
-/// teardown once that thread has been joined.
+/// packet alone.
+///
+/// Several buffers may share one state, each drained by a different listener
+/// thread: a record's instrumented kernels and its init/fini kernels submit
+/// through separate buffers but feed the same device heap, so a slab handed
+/// out through one buffer can be released through the other. \c Mutex
+/// serializes the services that touch the state; a service that never does
+/// (the host function call) runs without it, so a listener blocked inside one
+/// cannot stall the others.
 struct HostcallServiceState {
   HostcallServiceState(const hsa::ApiTableContainer<::AmdExtTable> &AmdExt,
                        hsa_agent_t Agent, hsa_amd_memory_pool_t DeviceMemoryPool,
                        size_t DeviceMemoryPoolAlignment)
       : AmdExt(AmdExt), Agent(Agent), DeviceMemoryPool(DeviceMemoryPool),
         DeviceMemoryPoolAlignment(DeviceMemoryPoolAlignment) {}
+
+  /// Reclaims whatever was allocated through the device-memory service and
+  /// never freed; nothing else knows about those blocks. Runs once the last
+  /// buffer sharing this state is gone.
+  ~HostcallServiceState();
+
+  HostcallServiceState(const HostcallServiceState &) = delete;
+  HostcallServiceState &operator=(const HostcallServiceState &) = delete;
+
+  /// Guards every member below against concurrent use by the listener threads
+  /// of the buffers sharing this state.
+  std::mutex Mutex;
 
   hsa::ApiTableContainer<::AmdExtTable> AmdExt;
   /// The agent whose waves submit into the owning buffer.
@@ -249,10 +268,16 @@ public:
   /// sizing this from the dispatch rather than from the agent's peak
   /// occupancy keeps the allocation small — the full-occupancy buffer HIP
   /// allocates per stream runs to tens of megabytes.
+  ///
+  /// \param SharedServices if non-null, the new buffer answers through this
+  /// existing service state (which must belong to \p Agent) instead of a
+  /// fresh one, so device memory handed out through either buffer can be
+  /// released through the other. See \c HostcallServiceState.
   static llvm::Expected<std::unique_ptr<HostcallBufferAllocation>>
   create(const hsa::ApiTableContainer<::CoreApiTable> &CoreApi,
          const hsa::ApiTableContainer<::AmdExtTable> &AmdExt, hsa_agent_t Agent,
-         uint32_t NumWaves);
+         uint32_t NumWaves,
+         std::shared_ptr<HostcallServiceState> SharedServices = nullptr);
 
   ~HostcallBufferAllocation();
 
@@ -266,15 +291,21 @@ public:
   /// argument.
   void *getDeviceVisibleAddress() const { return Buffer; }
 
+  /// The service state this buffer answers through; pass it to \c create to
+  /// stand up another buffer sharing it.
+  const std::shared_ptr<HostcallServiceState> &getServiceState() const {
+    return Services;
+  }
+
 private:
   HostcallBufferAllocation(const hsa::ApiTableContainer<::AmdExtTable> &AmdExt,
                            HostcallBuffer *Buffer,
-                           std::unique_ptr<HostcallServiceState> Services)
+                           std::shared_ptr<HostcallServiceState> Services)
       : AmdExt(AmdExt), Buffer(Buffer), Services(std::move(Services)) {}
 
   hsa::ApiTableContainer<::AmdExtTable> AmdExt;
   HostcallBuffer *Buffer{nullptr};
-  std::unique_ptr<HostcallServiceState> Services;
+  std::shared_ptr<HostcallServiceState> Services;
 };
 
 /// Owns the doorbell signal and the thread that answers hostcall packets.
