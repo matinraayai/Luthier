@@ -2797,11 +2797,22 @@ llvm::Error moveIModuleIntoTarget(llvm::Module &IModule,
   // look up a stale pointer that no longer maps to anything. Fixing the
   // operands here — while both the source key and the survivor are
   // still live — is the only correct spot.
-  for (llvm::Function &PayloadFn : IModule) {
-    if (!PayloadFn.hasFnAttribute(InjectedPayloadAttribute))
-      continue;
-    auto *MFRes =
-        IFAM.getCachedResult<llvm::MachineFunctionAnalysis>(PayloadFn);
+  //
+  // The functions moved above need the same fixup: their MIR is still cached
+  // in IFAM (pass 2 re-homes it below) and can name a placeholder too. The
+  // runtime-table ctor is the usual case: emitEntryPointSeed threads the
+  // placeholders into a constant seed array, which the IModule optimization
+  // pipeline folds into the ctor, leaving a direct (rel32) reference to the
+  // placeholder in its MIR.
+  llvm::SmallVector<llvm::Function *, 32> MFsToRemap;
+  for (llvm::Function &PayloadFn : IModule)
+    if (PayloadFn.hasFnAttribute(InjectedPayloadAttribute))
+      MFsToRemap.push_back(&PayloadFn);
+  for (llvm::Function *F : FuncsToMove)
+    if (!F->isDeclaration())
+      MFsToRemap.push_back(F);
+  for (llvm::Function *F : MFsToRemap) {
+    auto *MFRes = IFAM.getCachedResult<llvm::MachineFunctionAnalysis>(*F);
     if (!MFRes)
       continue;
     for (llvm::MachineBasicBlock &MBB : MFRes->getMF()) {
@@ -2912,9 +2923,10 @@ llvm::Error moveIModuleIntoTarget(llvm::Module &IModule,
   //
   // This has to run after the move loop so F->getParent() is the target module
   // when MachineFunctionAnalysis::run builds the (immediately replaced)
-  // destination result. The MIR's global operands need no fixup: pass 0 moved
-  // the globals themselves rather than copying them, so every GlobalValue the
-  // moved MIR names keeps its identity across the module boundary.
+  // destination result. The MIR's global operands need no further fixup: pass
+  // 0 moved the globals themselves rather than copying them, so they keep
+  // their identity across the module boundary, and operands naming a merged
+  // placeholder declaration were already redirected before it was erased.
   unsigned MovedMFs = 0;
   for (llvm::Function *F : FuncsToMove) {
     if (F->isDeclaration())
@@ -3462,6 +3474,7 @@ TargetModulePatcherPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
   PA.preserve<IModuleFunctionAnalysisManagerPrototypeProxy>();
   PA.preserve<IModuleMachineFunctionAnalysisManagerPrototypeProxy>();
   PA.preserve<llvm::AMDGPUResourceUsageAnalysis>();
+
   return PA;
 }
 

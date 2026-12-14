@@ -329,6 +329,57 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
     }
   };
 
+  /// Hands \p Src to the payload body as its value of the calling-convention
+  /// register \p CCReg (a preloaded SGPR argument or the packed work-item ID).
+  ///
+  /// ISel reads each such register exactly once, with a
+  /// <tt>%LiveIn = COPY $CCReg</tt> in the original entry block, which is now
+  /// \c Body. Writing \c $CCReg here and letting that copy read it would make
+  /// an allocatable physical register live across the edge to \c Body, which
+  /// pre-RA SSA MIR does not allow: \c LiveVariables only treats
+  /// non-allocatable successor live-ins as live-out, so it marks the write
+  /// here dead, and the register allocator is then free to hand \c $CCReg to
+  /// anything else across the edge (e.g. the preserved app value of the same
+  /// register, which gets spilled and killed before \c Body reads it).
+  ///
+  /// Instead, the ISel copy is redirected to read \p Src directly, and
+  /// \c $CCReg is dropped from \c Body 's live-ins. Only when the body still
+  /// reads \c $CCReg some other way is the physical register written here.
+  ///
+  /// \return \c true if \c $CCReg was written in the entry block
+  auto bindCallingConvReg = [&](llvm::MCRegister CCReg,
+                                llvm::Register Src) -> bool {
+    if (llvm::Register LiveInV = MRI.getLiveInVirtReg(CCReg)) {
+      for (llvm::MachineInstr &DefMI :
+           llvm::make_early_inc_range(MRI.def_instructions(LiveInV))) {
+        if (!DefMI.isCopy() || DefMI.getParent() == &EntryMBB)
+          continue;
+        llvm::MachineOperand &SrcMO = DefMI.getOperand(1);
+        if (SrcMO.getReg() != CCReg || SrcMO.getSubReg())
+          continue;
+        SrcMO.setReg(Src);
+        SrcMO.setIsKill(false);
+      }
+    }
+    const bool ReadOutsideEntry = llvm::any_of(
+        TRI->sub_and_superregs_inclusive(CCReg), [&](llvm::MCRegister R) {
+          return llvm::any_of(MRI.use_nodbg_instructions(R),
+                              [&](const llvm::MachineInstr &UseMI) {
+                                return UseMI.getParent() != &EntryMBB;
+                              });
+        });
+    if (ReadOutsideEntry) {
+      (void)llvm::BuildMI(EntryMBB, EntryIt, DL, TII->get(llvm::AMDGPU::COPY),
+                          CCReg)
+          .addReg(Src);
+      return true;
+    }
+    for (llvm::MCRegister R : TRI->sub_and_superregs_inclusive(CCReg))
+      if (Body.isLiveIn(R))
+        Body.removeLiveIn(R);
+    return false;
+  };
+
   /// 2. Before the MBB entry iterator, copy the EXEC mask into the
   /// appropriately sized virtual scalar register; If the payload has asked for
   /// the EXEC mask to be set to one before the injected payload is run (i.e.
@@ -599,10 +650,9 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       Failed = true;
       return;
     }
+    bool WroteCCReg = false;
     if (Info::NumLanes == 1) {
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                          TII->get(llvm::AMDGPU::COPY), CCChannels[0])
-          .addReg(LaneVRegs[0]);
+      WroteCCReg = bindCallingConvReg(CCChannels[0], LaneVRegs[0]);
     } else {
       // Build the pair in a plain allocatable SGPR class rather than the
       // calling-convention register's minimal class (e.g. CCR_SGPR_64, only
@@ -619,11 +669,10 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
         unsigned SubIdx = TRI->getSubRegIndex(CCReg, CCChannels[I]);
         (void)MIB.addReg(LaneVRegs[I]).addImm(SubIdx);
       }
-      (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
-                          TII->get(llvm::AMDGPU::COPY), CCReg)
-          .addReg(Pair);
+      WroteCCReg = bindCallingConvReg(CCReg, Pair);
     }
-    removeLiveIn(CCReg);
+    if (WroteCCReg)
+      removeLiveIn(CCReg);
   });
   if (Failed)
     return true;
@@ -672,16 +721,19 @@ bool IntrinsicMIRLoweringPass::processInjectedPayload(
       for (unsigned I = 0; I < 4; ++I)
         (void)RS.addReg(RsrcLanes[I])
             .addImm(llvm::SIRegisterInfo::getSubRegFromChannel(I));
+      llvm::Register WorkItemIDV =
+          MRI.createVirtualRegister(&llvm::AMDGPU::VGPR_32RegClass);
       // vdata, srsrc, soffset, offset, cpol, swz
       (void)llvm::BuildMI(EntryMBB, EntryIt, DL,
                           TII->get(llvm::AMDGPU::BUFFER_LOAD_DWORD_OFFSET),
-                          WorkItemIDReg)
+                          WorkItemIDV)
           .addReg(Rsrc)
           .addImm(-4)
           .addImm(0)
           .addImm(0)
           .addImm(0);
-      removeLiveIn(WorkItemIDReg);
+      if (bindCallingConvReg(WorkItemIDReg, WorkItemIDV))
+        removeLiveIn(WorkItemIDReg);
     }
   }
 
