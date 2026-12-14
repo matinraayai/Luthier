@@ -24,6 +24,7 @@
 #include "luthier/ToolCodeGen/TargetMachineInstrMDNode.h"
 #include <AMDGPU.h>
 #include <SIInstrInfo.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
@@ -352,15 +353,28 @@ tryEvalPatchpointCall(llvm::CallInst *CI, const ValConstMap &SubstMap,
 /// the lo/hi halves of a pointer phi'd as separate 32-bit registers) is left
 /// unresolved rather than expanded into spurious mixed targets.  \p Active is
 /// the current DFS path, used to break cycles (loop-carried phis).
+///
+/// \p Complete is cleared whenever some value \p V may take could not be
+/// enumerated (an unsubstituted \c Argument, a non-foldable instruction, an
+/// unmatched store reaching a load, ...), i.e. whenever \p Out may be missing
+/// values. It is never set; callers initialize it to \c true. A cycle back
+/// onto the current DFS path does not clear it: the values flowing around a
+/// loop-carried phi originate from its other incoming edges, which are
+/// enumerated separately.
 static void evalConstTargets(llvm::Value *V, const ValConstMap &SubstMap,
                              const llvm::DataLayout &DL,
                              llvm::FunctionAnalysisManager &FAM,
                              llvm::Module &IModule,
                              llvm::FunctionAnalysisManager &IFAM,
                              llvm::SmallPtrSetImpl<llvm::Value *> &Active,
-                             llvm::SmallVectorImpl<llvm::Constant *> &Out) {
+                             llvm::SmallVectorImpl<llvm::Constant *> &Out,
+                             bool &Complete) {
   auto add = [&](llvm::Constant *C) {
-    if (C && !llvm::is_contained(Out, C))
+    if (!C) {
+      Complete = false;
+      return;
+    }
+    if (!llvm::is_contained(Out, C))
       Out.push_back(C);
   };
 
@@ -378,25 +392,30 @@ static void evalConstTargets(llvm::Value *V, const ValConstMap &SubstMap,
   llvm::scope_exit Pop([&] { Active.erase(V); });
 
   auto *I = llvm::dyn_cast<llvm::Instruction>(V);
-  if (!I)
+  if (!I) {
+    // An Argument without a substitution, or a non-foldable constant-like
+    // value: its possible values are unknown here.
+    Complete = false;
     return;
+  }
 
   if (auto *P = llvm::dyn_cast<llvm::PHINode>(I)) {
     for (llvm::Value *In : P->incoming_values())
-      evalConstTargets(In, SubstMap, DL, FAM, IModule, IFAM, Active, Out);
+      evalConstTargets(In, SubstMap, DL, FAM, IModule, IFAM, Active, Out,
+                       Complete);
     return;
   }
   if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(I)) {
     evalConstTargets(Sel->getTrueValue(), SubstMap, DL, FAM, IModule, IFAM,
-                     Active, Out);
+                     Active, Out, Complete);
     evalConstTargets(Sel->getFalseValue(), SubstMap, DL, FAM, IModule, IFAM,
-                     Active, Out);
+                     Active, Out, Complete);
     return;
   }
   if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(I)) {
     llvm::SmallVector<llvm::Constant *> Ops;
     evalConstTargets(Cast->getOperand(0), SubstMap, DL, FAM, IModule, IFAM,
-                     Active, Ops);
+                     Active, Ops, Complete);
     for (llvm::Constant *C : Ops)
       add(llvm::ConstantFoldCastOperand(Cast->getOpcode(), C, Cast->getType(),
                                         DL));
@@ -410,8 +429,10 @@ static void evalConstTargets(llvm::Value *V, const ValConstMap &SubstMap,
     llvm::AAResults &AA = FAM.getResult<llvm::AAManager>(F);
     auto *MPhi = llvm::dyn_cast<llvm::MemoryPhi>(
         MSSA.getWalker()->getClobberingMemoryAccess(LI));
-    if (!MPhi)
+    if (!MPhi) {
+      Complete = false;
       return;
+    }
     llvm::MemoryLocation Loc = llvm::MemoryLocation::get(LI);
     auto toLoadTy = [&](llvm::Constant *C) -> llvm::Constant * {
       if (!C || C->getType() == LI->getType())
@@ -423,19 +444,25 @@ static void evalConstTargets(llvm::Value *V, const ValConstMap &SubstMap,
       auto *Def = llvm::dyn_cast<llvm::MemoryDef>(
           MSSA.getWalker()->getClobberingMemoryAccess(
               MPhi->getIncomingValue(Idx), Loc));
-      if (!Def || MSSA.isLiveOnEntryDef(Def))
+      if (!Def || MSSA.isLiveOnEntryDef(Def)) {
+        Complete = false;
         continue;
+      }
       auto *SI = llvm::dyn_cast_or_null<llvm::StoreInst>(Def->getMemoryInst());
-      if (!SI || !storeMatchesLoad(SI, LI, AA, DL))
+      if (!SI || !storeMatchesLoad(SI, LI, AA, DL)) {
+        Complete = false;
         continue;
+      }
       llvm::SmallVector<llvm::Constant *> SVals;
       evalConstTargets(SI->getValueOperand(), SubstMap, DL, FAM, IModule, IFAM,
-                       Active, SVals);
+                       Active, SVals, Complete);
       for (llvm::Constant *C : SVals)
         add(toLoadTy(C));
     }
     return;
   }
+  // Any other instruction that did not fold: unknown value.
+  Complete = false;
 }
 
 /// Extract a uint64_t address from a folded constant (ConstantInt or
@@ -534,7 +561,8 @@ static bool resolveViaPayloads(
         llvm::Function *,
         llvm::SmallVector<std::pair<llvm::CallInst *, llvm::Function *>>>
         &KnownCallers,
-    llvm::LLVMContext &Ctx, PrototypeCallGraph &Out);
+    llvm::LLVMContext &Ctx, PrototypeCallGraph &Out,
+    llvm::DenseSet<llvm::CallInst *> &PayloadResolved);
 
 // ---------------------------------------------------------------------------
 // Full IR-level call-target trace (target module + injected payloads)
@@ -595,6 +623,9 @@ runTrace(llvm::Module &TargetModule, llvm::FunctionAnalysisManager &TargetFAM,
   // Each pass may resolve indirect calls, adding new entries to KnownCallers
   // and enabling the next pass to resolve callee-side indirect calls whose
   // target depends on arguments supplied by newly resolved callers.
+  // Indirect sites that received targets from payload-side writes.
+  llvm::DenseSet<llvm::CallInst *> PayloadResolved;
+
   bool Changed = true;
   while (Changed) {
     Changed = false;
@@ -610,8 +641,9 @@ runTrace(llvm::Module &TargetModule, llvm::FunctionAnalysisManager &TargetFAM,
         auto tryResolve = [&](const ValConstMap &SubstMap) {
           llvm::SmallVector<llvm::Constant *> Cs;
           llvm::SmallPtrSet<llvm::Value *, 16> Active;
+          bool Unused = true; // completeness is decided after the fixpoint
           evalConstTargets(CI->getCalledOperand(), SubstMap, DL, TargetFAM,
-                           IModule, IFAM, Active, Cs);
+                           IModule, IFAM, Active, Cs, Unused);
           for (llvm::Constant *C : Cs) {
             // Prefer a direct Function-handle resolution (Constant wraps a
             // Function*): the payload path may emit ptrtoint(@fn) which is
@@ -690,14 +722,63 @@ runTrace(llvm::Module &TargetModule, llvm::FunctionAnalysisManager &TargetFAM,
     // can feed inter-procedural argument propagation.
     if (!Changed &&
         resolveViaPayloads(TargetModule, IModule, IDL, IFAM, AppMIToPayloads,
-                           EntryPointToDevFunc, KnownCallers, Ctx, Out))
+                           EntryPointToDevFunc, KnownCallers, Ctx, Out,
+                           PayloadResolved))
       Changed = true;
   }
 
-  // Mark incomplete call sites — any indirect call that was not fully
-  // resolved (i.e. not present in CallTargets at all, or where at least one
-  // call-site of its containing function failed to provide a constant for the
-  // callee operand).
+  // Mark incomplete call sites. Having at least one target does not make a
+  // site complete; a site is complete only if its recovered target set is
+  // provably exhaustive:
+  //
+  //  (a) Caller-independent sites: the callee operand enumerates exhaustively
+  //      with no argument substitution, and every enumerated constant maps to
+  //      a target-module function.
+  //
+  //  (b) Caller-dependent sites (the callee operand depends on arguments of
+  //      the enclosing function F, e.g. a return through the s[30:31] the
+  //      caller materialized, or a callee pointer kept live across a call):
+  //      the targets are only as complete as the set of F's callers. That
+  //      requires F to be an internal function (not the prototype's initial
+  //      entry, whose callers are outside the module, and not a kernel), every
+  //      known caller to supply arguments that enumerate exhaustively, and the
+  //      known-caller set itself to be exact. The latter holds only if no
+  //      indirect site anywhere in the module is incomplete, since an
+  //      unresolved site may call F at runtime; this is checked globally below
+  //      (greatest fixpoint: any genuinely-incomplete site poisons every
+  //      caller-dependent one).
+  //
+  //  (c) Sites resolved through payload-side writes keep the "has a target"
+  //      rule; payload write completeness is not tracked.
+  //
+  // Reporting a partially-resolved site as complete is unsound: e.g. a return
+  // from a device function called from N sites of which only one was resolved
+  // would be patched with a single-target hook, sending every return to the
+  // first call site's continuation.
+  auto mapsToTarget = [&](llvm::Constant *C) -> bool {
+    if (llvm::Function *TgtFn = extractFunctionHandle(C))
+      return resolveCrossModuleDeclaration(TgtFn, TargetModule)->getParent() ==
+             &TargetModule;
+    uint64_t Addr = extractAddr(C);
+    return Addr && EntryPointToDevFunc.contains(Addr);
+  };
+  auto enumeratesExhaustively = [&](llvm::CallInst *CI,
+                                    const ValConstMap &SubstMap) -> bool {
+    llvm::SmallVector<llvm::Constant *> Cs;
+    llvm::SmallPtrSet<llvm::Value *, 16> Active;
+    bool Complete = true;
+    evalConstTargets(CI->getCalledOperand(), SubstMap, DL, TargetFAM, IModule,
+                     IFAM, Active, Cs, Complete);
+    return Complete && !Cs.empty() && llvm::all_of(Cs, mapsToTarget);
+  };
+
+  llvm::SmallVector<llvm::CallInst *> CallerDependent;
+  bool AnyGenuinelyIncomplete = false;
+  auto markIncomplete = [&](llvm::CallInst *CI) {
+    Out.IncompleteCallSites.insert(CI);
+    Out.FullyRecovered = false;
+  };
+
   for (llvm::Function &F : TargetModule) {
     if (F.isDeclaration())
       continue;
@@ -709,9 +790,62 @@ runTrace(llvm::Module &TargetModule, llvm::FunctionAnalysisManager &TargetFAM,
       if (!Out.CallTargets.contains(CI)) {
         LLVM_DEBUG(luthier::dbgs() << "[PrototypeCallGraph] Unresolved call in "
                                    << F.getName() << "\n");
-        Out.IncompleteCallSites.insert(CI);
-        Out.FullyRecovered = false;
+        markIncomplete(CI);
+        AnyGenuinelyIncomplete = true;
+        continue;
       }
+      if (PayloadResolved.contains(CI))
+        continue; // (c)
+
+      // (a)
+      if (enumeratesExhaustively(CI, ValConstMap{}))
+        continue;
+
+      // (b)
+      bool CallersComplete =
+          F.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL &&
+          !F.hasFnAttribute(InitialEntryPointAttr);
+      auto CallerIt = KnownCallers.find(&F);
+      if (CallerIt == KnownCallers.end() || CallerIt->second.empty())
+        CallersComplete = false;
+      if (CallersComplete) {
+        for (const auto &[SiteCI, CallerF] : CallerIt->second) {
+          ValConstMap SubstMap;
+          ValConstMap SiteCache;
+          for (unsigned Idx = 0;
+               Idx < SiteCI->arg_size() && Idx < F.arg_size(); ++Idx) {
+            if (llvm::Constant *ArgC =
+                    tryEvalConst(SiteCI->getArgOperand(Idx), ValConstMap{},
+                                 SiteCache, DL, TargetFAM, IModule, IFAM))
+              SubstMap[F.getArg(Idx)] = ArgC;
+          }
+          if (!enumeratesExhaustively(CI, SubstMap)) {
+            CallersComplete = false;
+            break;
+          }
+        }
+      }
+      if (!CallersComplete) {
+        LLVM_DEBUG(luthier::dbgs()
+                   << "[PrototypeCallGraph] Partially resolved call in "
+                   << F.getName() << "\n");
+        markIncomplete(CI);
+        AnyGenuinelyIncomplete = true;
+        continue;
+      }
+      CallerDependent.push_back(CI);
+    }
+  }
+
+  // An incomplete site anywhere may be an unknown caller of any function, so
+  // no caller-derived target set can be trusted.
+  if (AnyGenuinelyIncomplete) {
+    for (llvm::CallInst *CI : CallerDependent) {
+      LLVM_DEBUG(luthier::dbgs()
+                 << "[PrototypeCallGraph] Caller-derived targets of call in "
+                 << CI->getFunction()->getName()
+                 << " may be missing callers; marking incomplete\n");
+      markIncomplete(CI);
     }
   }
 
@@ -765,8 +899,11 @@ static void collectPayloadWrites(llvm::Function &Payload,
     // evalConstTargets is usually enough.
     llvm::SmallPtrSet<llvm::Value *, 16> Active;
     ValConstMap Empty;
+    // Completeness of payload-side writes is not tracked; sites resolved
+    // through payloads keep the "has a target ⇒ complete" rule.
+    bool Unused = true;
     evalConstTargets(CI->getArgOperand(1), Empty, IDL, IFAM,
-                     *Payload.getParent(), IFAM, Active, W.Values);
+                     *Payload.getParent(), IFAM, Active, W.Values, Unused);
     if (!W.Values.empty())
       Out.push_back(std::move(W));
   }
@@ -824,7 +961,8 @@ static bool resolveViaPayloads(
         llvm::Function *,
         llvm::SmallVector<std::pair<llvm::CallInst *, llvm::Function *>>>
         &KnownCallers,
-    llvm::LLVMContext &Ctx, PrototypeCallGraph &Out) {
+    llvm::LLVMContext &Ctx, PrototypeCallGraph &Out,
+    llvm::DenseSet<llvm::CallInst *> &PayloadResolved) {
   if (AppMIToPayloads.size() == 0)
     return false;
 
@@ -899,6 +1037,7 @@ static bool resolveViaPayloads(
                        << F.getName() << " → " << TgtFn->getName()
                        << " via payload '" << Payload->getName() << "'\n");
             Targets.push_back(TgtFn);
+            PayloadResolved.insert(CI);
             KnownCallers[TgtFn].emplace_back(CI, &F);
             Changed = true;
           }
