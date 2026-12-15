@@ -440,6 +440,12 @@ patchRegMultiFallback(llvm::MCRegister DstReg, std::uint64_t Cur,
       reinterpret_cast<unsigned long>(&EntryPointToTraceFunctionAddrMapSize),
       0, 0, 0);
   auto Handle = static_cast<std::uint64_t>(Result[0]);
+  // The host answers 0 when it could not instrument, load or publish the
+  // callee. Branching through it would only surface later as an opaque page
+  // fault at address 0, so trap here instead; the host callback has already
+  // reported why. Only one lane is active, so the branch is wave-uniform.
+  if (Handle == 0)
+    __builtin_trap();
   // The hostcall's side effect may be that the host loads a *new code object*
   // holding the callee this wave is about to branch to, so this CU's
   // instruction cache can hold stale lines covering it. Invalidate before the
@@ -1693,8 +1699,14 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
     }
   });
 
-  /// If there aren't any instructions to patch return early
-  if (InstrsToRewrite.empty())
+  /// A kernel with nothing to patch never reaches the runtime resolver, so
+  /// return early. A device-function entry point cannot: its ctor is what
+  /// publishes its (trace address -> instrumented handle) pair into the
+  /// enclosing kernel's runtime table, and the runtime resolver loaded this
+  /// object for exactly that. A device function with no PC usage of its own
+  /// (e.g. a call's return site that is a lone \c s_endpgm ) still needs the
+  /// seed and the ctor, so it falls through to emit them below.
+  if (InstrsToRewrite.empty() && EP.isKernel())
     return llvm::PreservedAnalyses::all();
 
   /// Link the instrumentation logic with the IModule
@@ -1714,6 +1726,40 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
   if (auto Err = handleEntryPointToTraceFunctionAddrMapCtorDtor(
           P, EP, CG))
     return EmitAndReturn(std::move(Err), /*Mutated=*/true);
+
+  // The analyses the IModule changes below would invalidate; the same set
+  // whether or not any patch site was rewritten.
+  auto MakeResultPA = []() {
+    llvm::PreservedAnalyses PA = llvm::PreservedAnalyses::all();
+    PA.abandon<InjectedPayloadAndInstPointAnalysis>();
+    PA.abandon<PrototypeCallGraphAnalysis>();
+    PA.abandon<IPPredicatedLivenessAnalysis>();
+    PA.abandon<IPPredCFGAnalysis>();
+    return PA;
+  };
+
+  // A device-function entry point with no PC usage only needed the seed and
+  // ctor emitted above. Nothing will call the patch hooks, so unpin them from
+  // the used lists the parser link put them in and let DCE drop them.
+  if (InstrsToRewrite.empty()) {
+    using TE = EntryPointTraceFunctionEntry;
+    llvm::SmallPtrSet<llvm::Constant *, 8> UnusedHooks;
+    auto CollectHook = [&](auto *HostHandle) {
+      if (llvm::Function *F =
+              OffloadParser->getLLVMHandle<llvm::Function>(IModule, HostHandle))
+        UnusedHooks.insert(F);
+    };
+    CollectHook(&patchRegSingle);
+    CollectHook(&patchRegMulti<TE>);
+    CollectHook(&patchRegMulti<TE, TE>);
+    CollectHook(&patchRegMulti<TE, TE, TE>);
+    CollectHook(&patchRegMulti<TE, TE, TE, TE>);
+    CollectHook(&patchRegMulti<TE, TE, TE, TE, TE>);
+    llvm::removeFromUsedLists(IModule, [&](llvm::Constant *C) {
+      return C && UnusedHooks.contains(C->stripPointerCasts());
+    });
+    return MakeResultPA();
+  }
 
   // Inter-procedural predicated liveness. The scavenger reads live-outs
   // straight off each MI's PMBB successors — no per-MBB livein-seeding
@@ -1849,7 +1895,7 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
     return C && HookFns.contains(C->stripPointerCasts());
   });
 
-  llvm::PreservedAnalyses PA = llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses PA = MakeResultPA();
   // PA.preserve<TargetModuleAnalysisManagerPrototypeProxy>();
   // PA.preserve<TargetFunctionAnalysisManagerPrototypeProxy>();
   /// PA.preserve<llvm::FunctionAnalysisManagerModuleProxy>();
@@ -1858,10 +1904,6 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
   /// PA.preserve<IModuleAnalysisManagerPrototypeProxy>();
   // PA.preserve<IModuleFunctionAnalysisManagerPrototypeProxy>();
   // PA.preserve<IModuleMachineFunctionAnalysisManagerPrototypeProxy>();
-  PA.abandon<InjectedPayloadAndInstPointAnalysis>();
-  PA.abandon<PrototypeCallGraphAnalysis>();
-  PA.abandon<IPPredicatedLivenessAnalysis>();
-  PA.abandon<IPPredCFGAnalysis>();
   return PA;
 }
 
