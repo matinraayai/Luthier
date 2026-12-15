@@ -1866,8 +1866,8 @@ llvm::PreservedAnalyses CodeDiscoveryPass::run(Prototype &IP,
             TraceTermMD->getTraceInstrAddress();
         if (!TraceTermAddr.has_value())
           continue;
-      // UnvisitedPointsOfEntry.insert(
-        //    EntryPoint{*TraceTermAddr + TII->getInstSizeInBytes(*TraceTermMI)});
+      UnvisitedPointsOfEntry.insert(
+           EntryPoint{*TraceTermAddr + TII->getInstSizeInBytes(*TraceTermMI)});
 
         if (TraceTermMI->getOpcode() == llvm::AMDGPU::S_CALL_B64) {
           uint64_t CallTarget =
