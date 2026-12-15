@@ -313,12 +313,18 @@ class InstrumentationPipelineTrait {
 
           // The device table now carries the ctor-installed mapping. Read it
           // back and do the lookup fresh.
+          // A miss here is a codegen bug, not a transient condition: the
+          // object loaded fine but carries no ctor seeding this callee, so
+          // every later miss on it would re-instrument and re-load it, and
+          // the wave would branch to the 0 handle in the meantime. Fail
+          // loudly instead.
           if (!TryResolveFromDevice()) {
-            luthier::errs()
-                << "[InstrCountTool] callback: no map entry for 0x"
-                << llvm::utohexstr(CalleeAddr)
-                << " after load; the new code object's ctor did not seed one\n";
-            return;
+            llvm::report_fatal_error(
+                llvm::Twine("[InstrCountTool] callback: no map entry for 0x") +
+                    llvm::utohexstr(CalleeAddr) +
+                    " after load; the new code object's ctor did not seed "
+                    "one",
+                /*gen_crash_diag=*/false);
           }
           luthier::errs() << "[InstrCountTool] callback: mapped 0x"
                           << llvm::utohexstr(CalleeAddr) << " -> 0x"
