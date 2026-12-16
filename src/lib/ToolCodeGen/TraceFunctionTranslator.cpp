@@ -1443,6 +1443,51 @@ TraceFunctionTranslator::getRegFileKey(llvm::MCRegister Reg) const {
   return Key;
 }
 
+bool TraceFunctionTranslator::isOutsideRegFileAllocation(
+    llvm::MCRegister Reg) const {
+  llvm::MCRegister PhysReg = getPhysReg(Reg);
+  llvm::MCRegister First = TRI.getSubReg(PhysReg, llvm::AMDGPU::sub0);
+  if (!First)
+    First = PhysReg;
+  llvm::MCRegister BaseReg;
+  if (llvm::AMDGPU::SGPR_32RegClass.contains(First))
+    BaseReg = llvm::AMDGPU::SGPR0;
+  else if (llvm::AMDGPU::VGPR_32RegClass.contains(First))
+    BaseReg = llvm::AMDGPU::VGPR0;
+  else if (llvm::AMDGPU::AGPR_32RegClass.contains(First))
+    BaseReg = llvm::AMDGPU::AGPR0;
+  else
+    return false;
+  unsigned HwIdx =
+      TRI.getEncodingValue(First) & llvm::AMDGPU::HWEncoding::REG_IDX_MASK;
+  unsigned NumHalves = getPhysRegisterSize(Reg) / RegGranule;
+  return HwIdx * 2u + NumHalves > RegFileSize.at(BaseReg);
+}
+
+std::optional<TraceFunctionTranslator::StandardCallArgSlot>
+TraceFunctionTranslator::getStandardCallArgSlot(llvm::MCRegister Reg) const {
+  if (getPhysReg(Reg) == llvm::AMDGPU::MODE || isOutsideRegFileAllocation(Reg))
+    return std::nullopt;
+  auto [BaseReg, Offset, NumHalves] = getRegFileKey(Reg);
+  /// Call arguments are 32-bit lanes; 16-bit halves have no argument of their
+  /// own
+  if (NumHalves == 0 || Offset % 2 != 0 || NumHalves % 2 != 0)
+    return std::nullopt;
+  /// Same walk as \c emitIndirectTailCall
+  unsigned ArgPos = 0;
+  for (llvm::MCRegister RegFileBase : FunctionCallArgOrder) {
+    unsigned NumLanes32 = RegFileSize.at(RegFileBase) / 2u;
+    if (RegFileBase == BaseReg) {
+      if (Offset / 2u + NumHalves / 2u > NumLanes32)
+        return std::nullopt;
+      return StandardCallArgSlot{RegValueDesc{BaseReg, Offset, NumHalves},
+                                 ArgPos + Offset / 2u, NumHalves / 2u};
+    }
+    ArgPos += NumLanes32;
+  }
+  return std::nullopt;
+}
+
 std::string
 TraceFunctionTranslator::getRegfileValueName(llvm::MCRegister BaseReg) {
   switch (BaseReg) {
