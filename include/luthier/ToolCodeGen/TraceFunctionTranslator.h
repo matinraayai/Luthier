@@ -21,6 +21,7 @@
 #define LUTHIER_TOOL_CODE_GEN_TRACE_FUNCTION_TRANSLATOR_H
 #include "luthier/Common/DenseMapInfo.h"
 #include "luthier/ToolCodeGen/MIInlineAsmEmitter.h"
+#include "luthier/ToolCodeGen/RegValueMetadata.h"
 #include <GCNSubtarget.h>
 #include <SIInstrInfo.h>
 #include <llvm/ADT/DenseMap.h>
@@ -31,6 +32,7 @@
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/MC/MCRegister.h>
 #include <llvm/Support/Error.h>
+#include <optional>
 
 namespace llvm {
 
@@ -720,6 +722,31 @@ public:
   computeStandardDeviceFunctionType(llvm::LLVMContext &Ctx,
                                     const llvm::GCNSubtarget &ST,
                                     unsigned NumSGPRs, unsigned NumVGPRs);
+
+  /// Location of a register inside the argument list of a trace function
+  /// call (see \c getStandardDeviceFunctionType)
+  struct StandardCallArgSlot {
+    /// The register-file slice the register occupies
+    RegValueDesc Desc;
+    /// Index of the first 32-bit argument holding the register
+    unsigned FirstArg;
+    /// Number of consecutive 32-bit arguments holding the register
+    unsigned NumArgs;
+  };
+
+  /// \returns true if \p Reg is a plain SGPR, VGPR or AGPR (tuple) that
+  /// reaches past the register file the function declares (e.g. a register
+  /// scavenged after discovery). The translator reads such a register as the
+  /// file's base register and drops writes to it
+  [[nodiscard]] bool isOutsideRegFileAllocation(llvm::MCRegister Reg) const;
+
+  /// \returns where \p Reg is passed in the argument list of a trace function
+  /// call, following the same register-file layout and aliasing rules the
+  /// translator uses when it emits a call; \c std::nullopt if \p Reg is not
+  /// passed (e.g. \c MODE , or see \c isOutsideRegFileAllocation ) or is not
+  /// made of whole 32-bit lanes
+  [[nodiscard]] std::optional<StandardCallArgSlot>
+  getStandardCallArgSlot(llvm::MCRegister Reg) const;
 
   /// Main function for performing the IR translation
   void translate();

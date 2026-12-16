@@ -36,10 +36,13 @@
 #include "luthier/ToolCodeGen/PredicatedMachineBasicBlock.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
 #include "luthier/ToolCodeGen/TargetMachineInstrMDNode.h"
-#include "luthier/ToolCodeGen/TraceFunctionTranslationAnalysis.h"
+#include "luthier/ToolCodeGen/RegValueMetadata.h"
+#include "luthier/ToolCodeGen/TraceFunctionTranslator.h"
 #include <SIInstrInfo.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/CodeGen/LivePhysRegs.h>
 #include <llvm/CodeGen/MachineBasicBlock.h>
@@ -50,12 +53,16 @@
 #include <llvm/CodeGen/MachineRegisterInfo.h>
 #include <llvm/CodeGen/TargetInstrInfo.h>
 #include <llvm/CodeGen/TargetSubtargetInfo.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/IntrinsicsAMDGPU.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/MC/MCRegister.h>
@@ -67,6 +74,8 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/SubtargetFeature.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #endif // __HIP_DEVICE_COMPILE__
 
@@ -1250,6 +1259,487 @@ PatchPCUsagesPass::PatchPCUsagesPass(TargetAddressHostResolverFn TargetAddressHo
 
 namespace {
 
+/// \brief Keeps the lifted IR of one target trace function (owned by the
+/// pinned \c TraceFunctionTranslationAnalysis ) in step with the PC-usage
+/// rewrites by editing it in place, so the function never has to be
+/// re-translated.
+///
+/// The translator stamps every IR instruction it emits for an MI with that
+/// MI's distinct \c !pcsections node, and every MI a rewrite emits in place
+/// of a trace MI inherits that MI's node. The node therefore keys the mapping
+/// between an MI (or the group of MIs replacing it) and the IR instructions
+/// modelling it. The \c PATCHPOINT marker of an injected payload carries its
+/// own node, which is stamped on the \c luthier.patchpoint call emitted for
+/// it, exactly as the translator would.
+///
+/// Each edit reproduces what translating the rewritten MIR would emit:
+/// - an \c S_GETPC_B64 (or the return-address half of \c S_SWAPPC_B64 /
+///   \c S_CALL_B64 ) rewritten into \c S_MOV_B32 immediates: the
+///   \c llvm.amdgcn.s.getpc read becomes the constant it evaluates to;
+/// - a jump retargeted through a scavenged pair behind a payload: a
+///   \c luthier.patchpoint call is emitted before the lifted tail call, its
+///   register defs are written into the register state the call passes, and
+///   the call is re-emitted as an indirect tail call through the pair;
+/// - a call lowered into a barrier jump: the block's fall-through edge is
+///   replaced with \c unreachable , and blocks that only it reached (the
+///   dropped synthetic \c S_ENDPGM continuation and its EXEC scaffolding)
+///   are deleted.
+class TraceFunctionIRPatcher {
+public:
+  explicit TraceFunctionIRPatcher(llvm::MachineFunction &MF)
+      : MF(MF), F(MF.getFunction()),
+        TRI(*MF.getSubtarget().getRegisterInfo()) {}
+
+  /// \returns true if the function has lifted IR to keep up to date
+  [[nodiscard]] bool isTranslated() const { return !F.empty(); }
+
+  /// \returns true if the lifted IR was changed
+  [[nodiscard]] bool isMutated() const { return Mutated; }
+
+  [[nodiscard]] llvm::Function &getFunction() const { return F; }
+
+  /// Replaces every \c llvm.amdgcn.s.getpc read lifted from the MI(s) tagged
+  /// with \p MD by the constant \p PCValue the rewrite now materializes
+  void replacePCRead(const llvm::MDNode *MD, std::uint64_t PCValue);
+
+  /// Brings the IR in line with \p NewJump , the \c S_SETPC_B64(_return)
+  /// that jumps through \p TargetPair right after \p PatchPoint , the marker
+  /// of the payload writing the translated target into \p TargetPair .
+  /// \p ErasedBodyBBs are the IR blocks of MBBs the rewrite erased
+  llvm::Error rewriteTailCall(llvm::MachineInstr &NewJump,
+                              const llvm::MachineInstr &PatchPoint,
+                              llvm::MCRegister TargetPair,
+                              llvm::ArrayRef<llvm::BasicBlock *> ErasedBodyBBs);
+
+  /// Writes the register defs of the emitted patchpoints into the
+  /// function's \c luthier.bb_exit_reg_map . Call once, after the last edit
+  void finalize();
+
+private:
+  using IRBuilderTy =
+      llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderCallbackInserter>;
+
+  /// \returns an inserter that stamps \p MD on, and indexes, every
+  /// instruction a builder creates
+  llvm::IRBuilderCallbackInserter makeInserter(llvm::MDNode *MD) {
+    return llvm::IRBuilderCallbackInserter{[this, MD](llvm::Instruction *I) {
+      I->setMetadata(llvm::LLVMContext::MD_pcsections, MD);
+      if (IndexValid)
+        IRByMD[MD].push_back(I);
+    }};
+  }
+
+  /// \returns the IR instructions currently tagged with \p MD
+  llvm::ArrayRef<llvm::Instruction *> lookup(const llvm::MDNode *MD) {
+    if (!IndexValid) {
+      IRByMD.clear();
+      for (llvm::Instruction &I : llvm::instructions(F))
+        if (llvm::MDNode *PCS =
+                I.getMetadata(llvm::LLVMContext::MD_pcsections))
+          IRByMD[PCS].push_back(&I);
+      IndexValid = true;
+    }
+    auto It = IRByMD.find(MD);
+    if (It == IRByMD.end())
+      return {};
+    return It->second;
+  }
+
+  /// Erases \p I and drops it from the index
+  void eraseInst(llvm::Instruction *I) {
+    if (IndexValid)
+      if (llvm::MDNode *PCS = I->getMetadata(llvm::LLVMContext::MD_pcsections))
+        if (auto It = IRByMD.find(PCS); It != IRByMD.end())
+          llvm::erase(It->second, I);
+    I->eraseFromParent();
+  }
+
+  /// Lazily created translator, only used to query the argument layout of
+  /// trace function calls; never translates anything
+  llvm::Expected<const TraceFunctionTranslator &> getLayout() {
+    if (!Layout) {
+      llvm::Error Err = llvm::Error::success();
+      auto T = std::make_unique<TraceFunctionTranslator>(MF, Err);
+      LUTHIER_RETURN_ON_ERROR(std::move(Err));
+      Layout = std::move(T);
+    }
+    return *Layout;
+  }
+
+  /// \returns where \p Reg is passed by a lifted tail call with
+  /// \p NumCallArgs arguments, or \c std::nullopt if \p Reg lies outside
+  /// the function's declared register file (a register scavenged past it,
+  /// which the translation does not model); an error if it cannot be located
+  llvm::Expected<std::optional<TraceFunctionTranslator::StandardCallArgSlot>>
+  getSlot(llvm::MCRegister Reg, unsigned NumCallArgs);
+
+  unsigned getRegSizeInBits(llvm::MCRegister Reg) const {
+    return TRI.getRegSizeInBits(*TRI.getMinimalPhysRegClass(Reg));
+  }
+
+  std::string getDescName(const RegValueDesc &D) const {
+    return formatRegValueDescName(D, TRI.getName(D.BaseReg));
+  }
+
+  /// Merges \p Lanes (32-bit values, lowest register first) into one integer
+  static llvm::Value *composeLanes(llvm::IRBuilderBase &B,
+                                   llvm::ArrayRef<llvm::Value *> Lanes);
+
+  /// Splits the integer \p V into \p N 32-bit lanes, lowest register first
+  static void splitLanes(llvm::IRBuilderBase &B, llvm::Value *V, unsigned N,
+                         llvm::SmallVectorImpl<llvm::Value *> &Lanes);
+
+  /// Turns \p BB 's terminator into \c unreachable and deletes the blocks
+  /// that were only reachable through it
+  void dropFallThrough(llvm::BasicBlock &BB,
+                       llvm::ArrayRef<llvm::BasicBlock *> ErasedBodyBBs);
+
+  llvm::MachineFunction &MF;
+  llvm::Function &F;
+  const llvm::TargetRegisterInfo &TRI;
+  std::unique_ptr<TraceFunctionTranslator> Layout;
+  llvm::DenseMap<const llvm::MDNode *, llvm::SmallVector<llvm::Instruction *, 4>>
+      IRByMD;
+  bool IndexValid{false};
+  bool Mutated{false};
+  /// Register values each block's patchpoints leave behind at its exit
+  llvm::MapVector<const llvm::BasicBlock *,
+                  llvm::SmallVector<std::pair<RegValueDesc, llvm::Value *>, 4>>
+      ExitDefs;
+};
+
+void TraceFunctionIRPatcher::replacePCRead(const llvm::MDNode *MD,
+                                           std::uint64_t PCValue) {
+  if (!isTranslated() || !MD)
+    return;
+  llvm::SmallVector<llvm::IntrinsicInst *, 1> Reads;
+  for (llvm::Instruction *I : lookup(MD))
+    if (auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(I);
+        II && II->getIntrinsicID() == llvm::Intrinsic::amdgcn_s_getpc)
+      Reads.push_back(II);
+  for (llvm::IntrinsicInst *Read : Reads) {
+    auto *C = llvm::ConstantInt::get(Read->getType(), PCValue);
+    // The translator records a register written with a non-instruction value
+    // in the function's entry register map instead of on an instruction.
+    llvm::SmallVector<RegValueDesc, 2> Descs;
+    getRegValues(*Read, Descs);
+    for (const RegValueDesc &D : Descs)
+      addEntryRegMapping(F, C, D, getDescName(D));
+    Read->replaceAllUsesWith(C);
+    eraseInst(Read);
+    Mutated = true;
+  }
+}
+
+llvm::Expected<std::optional<TraceFunctionTranslator::StandardCallArgSlot>>
+TraceFunctionIRPatcher::getSlot(llvm::MCRegister Reg, unsigned NumCallArgs) {
+  auto LayoutOrErr = getLayout();
+  LUTHIER_RETURN_ON_ERROR(LayoutOrErr.takeError());
+  if (LayoutOrErr->isOutsideRegFileAllocation(Reg))
+    return std::nullopt;
+  auto Slot = LayoutOrErr->getStandardCallArgSlot(Reg);
+  if (!Slot || Slot->FirstArg + Slot->NumArgs > NumCallArgs)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: register {0} is not passed by the lifted tail "
+        "calls of '{1}', so its value cannot be updated in the translation.",
+        TRI.getName(Reg), F.getName()));
+  return *Slot;
+}
+
+llvm::Value *
+TraceFunctionIRPatcher::composeLanes(llvm::IRBuilderBase &B,
+                                     llvm::ArrayRef<llvm::Value *> Lanes) {
+  if (Lanes.size() == 1)
+    return Lanes.front();
+  auto *VecTy = llvm::FixedVectorType::get(B.getInt32Ty(), Lanes.size());
+  llvm::Value *Vec = llvm::PoisonValue::get(VecTy);
+  for (auto [Idx, Lane] : llvm::enumerate(Lanes))
+    Vec = B.CreateInsertElement(Vec, Lane, B.getInt32(Idx));
+  return B.CreateBitCast(Vec, B.getIntNTy(32 * Lanes.size()));
+}
+
+void TraceFunctionIRPatcher::splitLanes(
+    llvm::IRBuilderBase &B, llvm::Value *V, unsigned N,
+    llvm::SmallVectorImpl<llvm::Value *> &Lanes) {
+  if (N == 1) {
+    Lanes.push_back(V);
+    return;
+  }
+  llvm::Value *Vec =
+      B.CreateBitCast(V, llvm::FixedVectorType::get(B.getInt32Ty(), N));
+  for (unsigned Idx = 0; Idx < N; ++Idx)
+    Lanes.push_back(B.CreateExtractElement(Vec, B.getInt32(Idx)));
+}
+
+llvm::Error TraceFunctionIRPatcher::rewriteTailCall(
+    llvm::MachineInstr &NewJump, const llvm::MachineInstr &PatchPoint,
+    llvm::MCRegister TargetPair,
+    llvm::ArrayRef<llvm::BasicBlock *> ErasedBodyBBs) {
+  if (!isTranslated())
+    return llvm::Error::success();
+  llvm::MDNode *JumpMD = NewJump.getPCSections();
+  llvm::MDNode *PPMD = PatchPoint.getPCSections();
+  llvm::MachineBasicBlock &MBB = *NewJump.getParent();
+  auto *BB = const_cast<llvm::BasicBlock *>(MBB.getBasicBlock());
+  if (!JumpMD || !PPMD || !BB)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: MBB {0} of '{1}' has no translation or untagged "
+        "instructions; cannot patch its lifted IR.",
+        MBB.getNumber(), F.getName()));
+
+  // 1. Locate the tail call lifted from the jump being replaced.
+  llvm::CallInst *OldCall = nullptr;
+  for (llvm::Instruction *I : lookup(JumpMD)) {
+    auto *CI = llvm::dyn_cast<llvm::CallInst>(I);
+    if (!CI || !CI->isTailCall() || CI->getParent() != BB)
+      continue;
+    if (const llvm::Function *Callee = CI->getCalledFunction();
+        Callee && Callee->isIntrinsic())
+      continue;
+    OldCall = CI;
+  }
+  if (!OldCall)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: could not find the lifted tail call of the jump "
+        "in MBB {0} of '{1}'.",
+        MBB.getNumber(), F.getName()));
+
+  // The call passes the complete register state as it stands at the jump,
+  // one 32-bit lane per argument. Nothing sits between the PATCHPOINT and
+  // the jump, so it is also the state the payload starts from.
+  llvm::SmallVector<llvm::Value *> Args(OldCall->args());
+  const unsigned NumArgs = Args.size();
+  for (llvm::Value *A : Args)
+    if (!A->getType()->isIntegerTy(32))
+      return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+          "PatchPCUsagesPass: lifted tail call in '{0}' does not pass the "
+          "register state as 32-bit lanes.",
+          F.getName()));
+
+  // Registers past the declared register file (typically the scavenged
+  // target pair) are not part of the passed state. Like the translator, the
+  // IR drops writes to them from that state, but the values the payload
+  // writes there are kept so the jump through them stays precise. Reading
+  // one before it is written yields an unknown value: the scavenger only
+  // hands out dead registers.
+  llvm::SmallDenseMap<unsigned, llvm::Value *, 4> UnallocatedDefs;
+
+  // 2. Emit the payload's \c luthier.patchpoint call, mirroring how the
+  //    translator raises a PATCHPOINT: {payload handle, use values...} in,
+  //    the def values out (void / the value / a literal struct of values).
+  {
+    IRBuilderTy B(F.getContext(), llvm::ConstantFolder{}, makeInserter(PPMD));
+    B.SetInsertPoint(OldCall);
+    auto *PayloadHandle = llvm::cast<llvm::Function>(
+        const_cast<llvm::GlobalValue *>(PatchPoint.getOperand(2).getGlobal()));
+    llvm::SmallVector<llvm::Value *, 4> PPArgs{PayloadHandle};
+    llvm::SmallVector<llvm::Type *, 4> PPArgTys{PayloadHandle->getType()};
+    llvm::SmallVector<
+        std::pair<llvm::MCRegister,
+                  std::optional<TraceFunctionTranslator::StandardCallArgSlot>>,
+        4>
+        DefSlots;
+    for (const llvm::MachineOperand &Op : PatchPoint.operands()) {
+      if (!Op.isReg())
+        continue;
+      const llvm::MCRegister Reg = Op.getReg().asMCReg();
+      auto SlotOrErr = getSlot(Reg, NumArgs);
+      LUTHIER_RETURN_ON_ERROR(SlotOrErr.takeError());
+      if (Op.isDef()) {
+        DefSlots.emplace_back(Reg, *SlotOrErr);
+        continue;
+      }
+      llvm::Value *Use =
+          *SlotOrErr ? composeLanes(B, llvm::ArrayRef(Args).slice(
+                                           (*SlotOrErr)->FirstArg,
+                                           (*SlotOrErr)->NumArgs))
+                     : B.CreateFreeze(llvm::PoisonValue::get(
+                           B.getIntNTy(getRegSizeInBits(Reg))));
+      PPArgs.push_back(Use);
+      PPArgTys.push_back(Use->getType());
+    }
+
+    llvm::SmallVector<llvm::Type *, 4> DefTys;
+    for (const auto &[Reg, S] : DefSlots)
+      DefTys.push_back(B.getIntNTy(getRegSizeInBits(Reg)));
+    llvm::Type *RetTy = DefTys.empty()       ? B.getVoidTy()
+                        : DefTys.size() == 1 ? DefTys.front()
+                                             : llvm::StructType::get(
+                                                   F.getContext(), DefTys);
+    auto *PPFn = llvm::Function::Create(
+        llvm::FunctionType::get(RetTy, PPArgTys, /*isVarArg=*/false),
+        llvm::GlobalValue::ExternalLinkage, "luthier.patchpoint",
+        F.getParent());
+    llvm::CallInst *PPCall = B.CreateCall(PPFn, PPArgs);
+
+    // Write the defs into the register state the jump passes on.
+    auto &BBExitDefs = ExitDefs[BB];
+    for (auto [Idx, RegAndSlot] : llvm::enumerate(DefSlots)) {
+      auto &[Reg, OptSlot] = RegAndSlot;
+      llvm::Value *Def =
+          DefSlots.size() == 1
+              ? PPCall
+              : B.CreateExtractValue(PPCall, {static_cast<unsigned>(Idx)});
+      if (!OptSlot) {
+        UnallocatedDefs[Reg.id()] = Def;
+        continue;
+      }
+      const auto &S = *OptSlot;
+      if (auto *DefI = llvm::dyn_cast<llvm::Instruction>(Def))
+        attachRegValue(*DefI, S.Desc, getDescName(S.Desc));
+      llvm::SmallVector<llvm::Value *, 2> Lanes;
+      splitLanes(B, Def, S.NumArgs, Lanes);
+      llvm::copy(Lanes, Args.begin() + S.FirstArg);
+      llvm::erase_if(BBExitDefs, [&](const auto &E) {
+        return E.first.BaseReg == S.Desc.BaseReg &&
+               E.first.HalfWordOffset < S.Desc.HalfWordOffset +
+                                            S.Desc.NumHalves &&
+               S.Desc.HalfWordOffset <
+                   E.first.HalfWordOffset + E.first.NumHalves;
+      });
+      BBExitDefs.emplace_back(S.Desc, Def);
+    }
+  }
+
+  // 3. Re-emit the jump as an indirect tail call through the target pair.
+  llvm::CallInst *NewCall;
+  {
+    auto SlotOrErr = getSlot(TargetPair, NumArgs);
+    LUTHIER_RETURN_ON_ERROR(SlotOrErr.takeError());
+    IRBuilderTy B(F.getContext(), llvm::ConstantFolder{},
+                  makeInserter(JumpMD));
+    B.SetInsertPoint(OldCall);
+    llvm::Value *Target = nullptr;
+    if (*SlotOrErr) {
+      Target = composeLanes(B, llvm::ArrayRef(Args).slice(
+                                   (*SlotOrErr)->FirstArg,
+                                   (*SlotOrErr)->NumArgs));
+    } else if (llvm::Value *Def = UnallocatedDefs.lookup(TargetPair.id())) {
+      Target = Def;
+    } else {
+      // The payload may have written the pair one half at a time.
+      llvm::Value *Lo = UnallocatedDefs.lookup(
+          TRI.getSubReg(TargetPair, llvm::AMDGPU::sub0).id());
+      llvm::Value *Hi = UnallocatedDefs.lookup(
+          TRI.getSubReg(TargetPair, llvm::AMDGPU::sub1).id());
+      Target = Lo && Hi ? composeLanes(B, {Lo, Hi})
+                        : B.CreateFreeze(llvm::PoisonValue::get(
+                              B.getIntNTy(getRegSizeInBits(TargetPair))));
+    }
+    llvm::Value *FuncPtr = B.CreateBitOrPointerCast(Target, B.getPtrTy());
+    NewCall = B.CreateCall(OldCall->getFunctionType(), FuncPtr, Args);
+    NewCall->setTailCallKind(llvm::CallInst::TCK_Tail);
+    NewCall->setCallingConv(OldCall->getCallingConv());
+  }
+  OldCall->replaceAllUsesWith(NewCall);
+  eraseInst(OldCall);
+
+  // 4. Drop what only fed the old call (e.g. the S_ADD_PC_I64 target
+  //    arithmetic, or a direct callee's displacement math).
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    llvm::SmallVector<llvm::Instruction *, 8> Group(lookup(JumpMD));
+    for (llvm::Instruction *I : Group)
+      if (I != NewCall && I->use_empty() &&
+          llvm::wouldInstructionBeTriviallyDead(I)) {
+        eraseInst(I);
+        Changed = true;
+      }
+  }
+
+  // 5. The jump is a barrier: the block no longer falls through.
+  if (!MBB.canFallThrough())
+    dropFallThrough(*BB, ErasedBodyBBs);
+
+  Mutated = true;
+  return llvm::Error::success();
+}
+
+void TraceFunctionIRPatcher::dropFallThrough(
+    llvm::BasicBlock &BB, llvm::ArrayRef<llvm::BasicBlock *> ErasedBodyBBs) {
+  llvm::Instruction *Term = BB.getTerminator();
+  if (!Term || llvm::isa<llvm::UnreachableInst>(Term))
+    return;
+  llvm::SmallSetVector<llvm::BasicBlock *, 4> OldSuccs;
+  for (llvm::BasicBlock *Succ : llvm::successors(&BB))
+    OldSuccs.insert(Succ);
+  for (llvm::BasicBlock *Succ : OldSuccs)
+    Succ->removePredecessor(&BB);
+  eraseInst(Term);
+  llvm::IRBuilder<>(&BB).CreateUnreachable();
+  // \c removePredecessor may have folded tagged PHIs away
+  IndexValid = false;
+
+  // A block is dead once nothing reaches it, unless it is the IR block of a
+  // live MBB (those may legitimately have no IR predecessor) or the entry.
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> LiveBodies;
+  for (const llvm::MachineBasicBlock &LiveMBB : MF)
+    if (const llvm::BasicBlock *Body = LiveMBB.getBasicBlock())
+      LiveBodies.insert(Body);
+  llvm::SmallSetVector<llvm::BasicBlock *, 8> Dead;
+  llvm::SmallVector<llvm::BasicBlock *, 8> Worklist(OldSuccs.begin(),
+                                                    OldSuccs.end());
+  Worklist.append(ErasedBodyBBs.begin(), ErasedBodyBBs.end());
+  while (!Worklist.empty()) {
+    llvm::BasicBlock *Cand = Worklist.pop_back_val();
+    if (Cand == &F.getEntryBlock() || LiveBodies.contains(Cand) ||
+        Dead.contains(Cand))
+      continue;
+    if (!llvm::all_of(llvm::predecessors(Cand), [&](llvm::BasicBlock *Pred) {
+          return Dead.contains(Pred);
+        }))
+      continue;
+    Dead.insert(Cand);
+    llvm::append_range(Worklist, llvm::successors(Cand));
+  }
+  if (!Dead.empty())
+    llvm::DeleteDeadBlocks(Dead.takeVector());
+}
+
+void TraceFunctionIRPatcher::finalize() {
+  // Only blocks ending in a patched tail call have new exit values; such a
+  // block has no IR successor, so its entry is informational. Slices a
+  // payload overwrote are replaced by its defs; entries of deleted blocks
+  // drop out because their block address no longer resolves.
+  if (ExitDefs.empty() || !F.getMetadata(BBExitRegMapMDKindName))
+    return;
+  llvm::DenseMap<const llvm::BasicBlock *,
+                 llvm::SmallVector<std::pair<RegValueDesc, llvm::Value *>, 8>>
+      ExitMap;
+  getBBExitRegMap(F, ExitMap);
+
+  llvm::SmallVector<llvm::MDNode *, 16> PerBBEntries;
+  for (llvm::BasicBlock &BB : F) {
+    auto It = ExitMap.find(&BB);
+    if (It == ExitMap.end())
+      continue;
+    auto &Slices = It->second;
+    if (auto DefIt = ExitDefs.find(&BB); DefIt != ExitDefs.end()) {
+      for (const auto &[DefDesc, DefV] : DefIt->second) {
+        llvm::erase_if(Slices, [&](const auto &S) {
+          return S.first.BaseReg == DefDesc.BaseReg &&
+                 S.first.HalfWordOffset <
+                     DefDesc.HalfWordOffset + DefDesc.NumHalves &&
+                 DefDesc.HalfWordOffset <
+                     S.first.HalfWordOffset + S.first.NumHalves;
+        });
+        Slices.emplace_back(DefDesc, DefV);
+      }
+    }
+    // \c BBExitRegSlice holds views into \c Names : reserve so they stay put
+    llvm::SmallVector<std::string, 8> Names;
+    llvm::SmallVector<BBExitRegSlice, 8> Entry;
+    Names.reserve(Slices.size());
+    Entry.reserve(Slices.size());
+    for (const auto &[Desc, V] : Slices) {
+      Names.push_back(getDescName(Desc));
+      Entry.push_back({V, Desc, llvm::StringRef(Names.back())});
+    }
+    PerBBEntries.push_back(buildBBExitRegMapEntry(F, &BB, Entry));
+  }
+  setBBExitRegMap(F, PerBBEntries);
+}
+
 /// Container for the pass's per-run state. Kept local so the pass itself is
 /// stateless outside its members.
 struct RunContext {
@@ -1276,24 +1766,21 @@ struct RunContext {
   // specialization unavailable — the fallback path below skips it.
   llvm::Function *PatchRegMultiHookByN[MaxMultiHookN] = {nullptr};
 
-  // MBBs touched by any per-opcode rewrite this run. After the walk,
-  // every entry here is passed to \c TranslationState::markDirty so the
-  // pinned \c TraceFunctionTranslationAnalysis result stays in sync with
-  // the mutated MIR (see the header comment on that analysis for the
-  // dirty-marking contract). Direct-initialized to a zero-reserved
-  // \c DenseMap so aggregate initialization of \c RunContext doesn't
-  // have to name the field (the explicit ctor blocks copy-init on
-  // omitted members).
-  llvm::DenseMap<llvm::MachineFunction *,
-                 llvm::SmallPtrSet<llvm::MachineBasicBlock *, 8>>
-      DirtyMBBsByMF{0};
-};
+  // In-place editors of the lifted IR of every target function a rewrite
+  // touched; see \c TraceFunctionIRPatcher . Direct-initialized to a
+  // zero-reserved \c MapVector so aggregate initialization of \c RunContext
+  // doesn't have to name the field.
+  llvm::MapVector<llvm::MachineFunction *,
+                  std::unique_ptr<TraceFunctionIRPatcher>>
+      IRPatchers{};
 
-/// Record \p MBB as touched by a per-opcode rewrite so we can hand it to
-/// \c TranslationState::markDirty at the end of \c run.
-void markMBBDirty(RunContext &RC, llvm::MachineBasicBlock &MBB) {
-  RC.DirtyMBBsByMF[MBB.getParent()].insert(&MBB);
-}
+  TraceFunctionIRPatcher &getIRPatcher(llvm::MachineFunction &MF) {
+    std::unique_ptr<TraceFunctionIRPatcher> &Patcher = IRPatchers[&MF];
+    if (!Patcher)
+      Patcher = std::make_unique<TraceFunctionIRPatcher>(MF);
+    return *Patcher;
+  }
+};
 
 /// Small local helper: `siteResolution` on a callgraph miss returns an
 /// empty, "incomplete" record, matching the semantics of a site the
@@ -1406,15 +1893,33 @@ llvm::Error injectRegPatchPayload(RunContext &RC, llvm::MachineInstr &MI,
 }
 
 /// Rewrite a single S_GETPC_B64 into a pair of S_MOV_B32 immediates
-/// materializing `TraceAddr + 4` into its destination pair.
-void rewriteGetPC(llvm::MachineInstr &MI, std::uint64_t TraceAddr) {
+/// materializing `TraceAddr + 4` into its destination pair. In the lifted
+/// IR, the PC read becomes that constant.
+void rewriteGetPC(RunContext &RC, llvm::MachineInstr &MI,
+                  std::uint64_t TraceAddr) {
   llvm::MachineBasicBlock &MBB = *MI.getParent();
-  const llvm::MachineFunction &MF = *MI.getMF();
+  llvm::MachineFunction &MF = *MI.getMF();
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
   const llvm::MCRegister DstPair = MI.getOperand(0).getReg();
   emitMaterialize64BitImm(MBB, MI, DstPair, TraceAddr + 4, TII, TRI);
+  RC.getIRPatcher(MF).replacePCRead(MI.getPCSections(), TraceAddr + 4);
   MI.eraseFromParent();
+}
+
+/// \returns the PATCHPOINT marker \c Prototype::createInjectedPayload just
+/// inserted right before \p MI
+llvm::Expected<llvm::MachineInstr &>
+getInjectedPatchPoint(llvm::MachineInstr &MI) {
+  llvm::MachineBasicBlock &MBB = *MI.getParent();
+  if (MI.getIterator() == MBB.begin() ||
+      std::prev(MI.getIterator())->getOpcode() !=
+          llvm::TargetOpcode::PATCHPOINT)
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "PatchPCUsagesPass: no PATCHPOINT marker precedes the patched jump in "
+        "MF '{0}' MBB {1}",
+        MI.getMF()->getName(), MBB.getNumber()));
+  return *std::prev(MI.getIterator());
 }
 
 /// S_SETPC_B64: scavenge an SReg_64 pair, inject a payload that translates
@@ -1442,9 +1947,12 @@ llvm::Error rewriteSetPC(RunContext &RC, llvm::MachineInstr &MI) {
   auto SR = resolveSiteAtAddr(RC, getMITraceAddr(MI));
   if (auto Err = injectRegPatchPayload(RC, MI, TargetReg, ScavPair, SR))
     return Err;
+  auto PatchPointOrErr = getInjectedPatchPoint(MI);
+  LUTHIER_RETURN_ON_ERROR(PatchPointOrErr.takeError());
 
   TargetMO.setReg(ScavPair);
-  return llvm::Error::success();
+  return RC.getIRPatcher(*MI.getMF())
+      .rewriteTailCall(MI, *PatchPointOrErr, ScavPair, {});
 }
 
 /// Drop the synthetic \c S_ENDPGM continuation \c CodeDiscoveryPass placed
@@ -1460,8 +1968,12 @@ llvm::Error rewriteSetPC(RunContext &RC, llvm::MachineInstr &MI) {
 /// A synthetic-endpgm MBB is identified by its shape rather than a flag,
 /// mirroring the "1 MI, opcode \c S_ENDPGM" pattern \c CodeDiscoveryPass
 /// emits (see the "Isolated synthetic S_ENDPGM MBB" section).
-void dropDeadSyntheticEndpgmContinuation(llvm::MachineBasicBlock &CallMBB) {
-  llvm::MachineFunction &MF = *CallMBB.getParent();
+///
+/// \returns the lifted IR blocks of the erased MBBs, so the translation can
+/// drop them as well
+llvm::SmallVector<llvm::BasicBlock *, 2>
+dropDeadSyntheticEndpgmContinuation(llvm::MachineBasicBlock &CallMBB) {
+  llvm::SmallVector<llvm::BasicBlock *, 2> ErasedBodyBBs;
   llvm::SmallVector<llvm::MachineBasicBlock *, 2> DeadSuccs;
   for (llvm::MachineBasicBlock *Succ : CallMBB.successors()) {
     if (Succ->size() != 1)
@@ -1473,11 +1985,14 @@ void dropDeadSyntheticEndpgmContinuation(llvm::MachineBasicBlock &CallMBB) {
   for (llvm::MachineBasicBlock *Succ : DeadSuccs) {
     CallMBB.removeSuccessor(Succ);
     if (Succ->pred_empty()) {
+      if (const llvm::BasicBlock *BodyBB = Succ->getBasicBlock())
+        ErasedBodyBBs.push_back(const_cast<llvm::BasicBlock *>(BodyBB));
       Succ->eraseFromParent();
       LLVM_DEBUG(llvm::dbgs() << "[PatchPCUsagesPass]     dropped dead "
                                  "synthetic S_ENDPGM MBB\n");
     }
   }
+  return ErasedBodyBBs;
 }
 
 /// S_SWAPPC_B64: materialize `TraceAddr + 4` into the RA-dest pair via
@@ -1506,8 +2021,11 @@ llvm::Error rewriteSwapPC(RunContext &RC, llvm::MachineInstr &MI,
         "target in MF '{0}' MBB {1}",
         MF.getName(), MBB.getNumber()));
 
-  // 1. Manually pre-write the RA reg with the trace-domain return address.
+  // 1. Manually pre-write the RA reg with the trace-domain return address;
+  //    the lifted IR's PC read becomes that constant.
   emitMaterialize64BitImm(MBB, MI, DstPair, TraceAddr + 4, TII, TRI);
+  RC.getIRPatcher(*MBB.getParent())
+      .replacePCRead(MI.getPCSections(), TraceAddr + 4);
 
   // 2. Inject the target-reg payload — it translates TargetReg into the
   //    handle of the resolved trace Function, written to ScavPair, before
@@ -1515,6 +2033,8 @@ llvm::Error rewriteSwapPC(RunContext &RC, llvm::MachineInstr &MI,
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
   if (auto Err = injectRegPatchPayload(RC, MI, TargetReg, ScavPair, SR))
     return Err;
+  auto PatchPointOrErr = getInjectedPatchPoint(MI);
+  LUTHIER_RETURN_ON_ERROR(PatchPointOrErr.takeError());
 
   // 3. Convert S_SWAPPC_B64 into a plain S_SETPC_B64 through ScavPair: build
   //    a fresh MI, then drop the original.
@@ -1528,8 +2048,9 @@ llvm::Error rewriteSwapPC(RunContext &RC, llvm::MachineInstr &MI,
   if (TraceMD)
     NewMI->setPCSections(*MI.getMF(), TraceMD);
   MI.eraseFromParent();
-  dropDeadSyntheticEndpgmContinuation(MBB);
-  return llvm::Error::success();
+  auto ErasedBodyBBs = dropDeadSyntheticEndpgmContinuation(MBB);
+  return RC.getIRPatcher(*MBB.getParent())
+      .rewriteTailCall(*NewMI, *PatchPointOrErr, ScavPair, ErasedBodyBBs);
 }
 
 /// S_CALL_B64: scavenge an SReg_64 pair to hold the jump target, materialize
@@ -1551,14 +2072,19 @@ llvm::Error rewriteCall(RunContext &RC, llvm::MachineInstr &MI,
         "target in MF '{0}' MBB {1}",
         MF.getName(), MBB.getNumber()));
 
-  // Materialize RA (dst operand of S_CALL_B64).
+  // Materialize RA (dst operand of S_CALL_B64); the lifted IR's PC read
+  // becomes that constant.
   const llvm::MCRegister DstPair = MI.getOperand(0).getReg();
   emitMaterialize64BitImm(MBB, MI, DstPair, TraceAddr + 4, TII, TRI);
+  RC.getIRPatcher(*MBB.getParent())
+      .replacePCRead(MI.getPCSections(), TraceAddr + 4);
 
   // Inject the callee-reg patch payload against the scavenged pair.
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
   if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, ScavPair, SR))
     return Err;
+  auto PatchPointOrErr = getInjectedPatchPoint(MI);
+  LUTHIER_RETURN_ON_ERROR(PatchPointOrErr.takeError());
 
   // Emit `S_SETPC_B64 <scavenged>` and carry the original S_CALL_B64's
   // pcsections MDNode across.
@@ -1569,8 +2095,9 @@ llvm::Error rewriteCall(RunContext &RC, llvm::MachineInstr &MI,
   if (TraceMD)
     NewMI->setPCSections(*MI.getMF(), TraceMD);
   MI.eraseFromParent();
-  dropDeadSyntheticEndpgmContinuation(MBB);
-  return llvm::Error::success();
+  auto ErasedBodyBBs = dropDeadSyntheticEndpgmContinuation(MBB);
+  return RC.getIRPatcher(*MBB.getParent())
+      .rewriteTailCall(*NewMI, *PatchPointOrErr, ScavPair, ErasedBodyBBs);
 }
 
 /// S_ADD_PC_I64: as S_CALL_B64 but with no return address to materialize.
@@ -1591,6 +2118,8 @@ llvm::Error rewriteAddPC(RunContext &RC, llvm::MachineInstr &MI,
   auto SR = resolveSiteAtAddr(RC, TraceAddr);
   if (auto Err = injectRegPatchPayload(RC, MI, ScavPair, ScavPair, SR))
     return Err;
+  auto PatchPointOrErr = getInjectedPatchPoint(MI);
+  LUTHIER_RETURN_ON_ERROR(PatchPointOrErr.takeError());
 
   // Emit `S_SETPC_B64 <scavenged>` and carry the original S_ADD_PC_I64's
   // pcsections MDNode across.
@@ -1601,8 +2130,9 @@ llvm::Error rewriteAddPC(RunContext &RC, llvm::MachineInstr &MI,
   if (TraceMD)
     NewMI->setPCSections(*MI.getMF(), TraceMD);
   MI.eraseFromParent();
-  dropDeadSyntheticEndpgmContinuation(MBB);
-  return llvm::Error::success();
+  auto ErasedBodyBBs = dropDeadSyntheticEndpgmContinuation(MBB);
+  return RC.getIRPatcher(*MBB.getParent())
+      .rewriteTailCall(*NewMI, *PatchPointOrErr, ScavPair, ErasedBodyBBs);
 }
 
 bool needsPCRewrite(const llvm::MachineInstr &MI) {
@@ -1628,27 +2158,12 @@ llvm::Error rewriteIfRelevant(RunContext &RC, llvm::MachineInstr &MI) {
   if (!TraceAddr)
     return llvm::Error::success();
 
-  // Every opcode handled below mutates the containing MBB in-place (an
-  // instruction is inserted, replaced, or erased). Mark the MBB dirty for
-  // \c TraceFunctionTranslationAnalysis before dispatching so the record
-  // survives if the rewrite has to return an error partway through.
+  // Every rewrite below keeps the lifted IR of the containing function in
+  // step with the MIR it produces (see \c TraceFunctionIRPatcher ).
   const unsigned Opcode = MI.getOpcode();
   switch (Opcode) {
   case llvm::AMDGPU::S_GETPC_B64:
-  case llvm::AMDGPU::S_SETPC_B64:
-  case llvm::AMDGPU::S_SETPC_B64_return:
-  case llvm::AMDGPU::S_SWAPPC_B64:
-  case llvm::AMDGPU::S_CALL_B64:
-  case llvm::AMDGPU::S_ADD_PC_I64:
-    markMBBDirty(RC, *MI.getParent());
-    break;
-  default:
-    return llvm::Error::success();
-  }
-
-  switch (Opcode) {
-  case llvm::AMDGPU::S_GETPC_B64:
-    rewriteGetPC(MI, *TraceAddr);
+    rewriteGetPC(RC, MI, *TraceAddr);
     return llvm::Error::success();
   case llvm::AMDGPU::S_SETPC_B64:
   case llvm::AMDGPU::S_SETPC_B64_return:
@@ -1850,35 +2365,22 @@ PatchPCUsagesPass::run(Prototype &P, PrototypeAnalysisManager &PAM) {
       return EmitAndReturn(std::move(Err), /*Mutated=*/true);
   }
 
-  // Trigger a re-translation of every mutated target MF: the pinned
-  // \c TraceFunctionTranslationAnalysis lives in the target-side
-  // MachineFunctionAnalysisManager, and the correct contract for a
-  // mutating pass is to mark each touched MBB dirty on its
-  // \c TranslationState — the next consumer's \c flush() picks up the
-  // metadata and re-lifts the affected blocks. See the header for
-  // \c TranslationState's dirty-marking rules.
-  llvm::MachineFunctionAnalysisManager &TargetMFAM =
-      PAM.getResult<TargetMachineFunctionAnalysisManagerPrototypeProxy>(P)
-          .getManager();
-  for (auto &[MF, MBBs] : RC.DirtyMBBsByMF) {
-    TranslationState &TState =
-        TargetMFAM.getResult<TraceFunctionTranslationAnalysis>(*MF);
-    for (llvm::MachineBasicBlock *MBB : MBBs)
-      TState.markDirty(*MBB);
-    if (auto Err = TState.flush())
-      return EmitAndReturn(std::move(Err), /*Mutated=*/true);
-  }
-
-  /// Invalidate function-level analysis for the target module
-  /// except for the machine function analysis
+  // The rewrites edited the lifted IR of the target functions in place, so
+  // \c TraceFunctionTranslationAnalysis stays valid with nothing left to
+  // re-translate. Finish the IR bookkeeping, then invalidate the IR-level
+  // analyses of each edited function except the machine function itself.
   {
     llvm::FunctionAnalysisManager &TargetFAM =
         PAM.getResult<TargetFunctionAnalysisManagerPrototypeProxy>(P)
             .getManager();
     llvm::PreservedAnalyses IRPA = llvm::PreservedAnalyses::none();
     IRPA.preserve<llvm::MachineFunctionAnalysis>();
-    for (auto &[MF, MBBs] : RC.DirtyMBBsByMF)
-      TargetFAM.invalidate(MF->getFunction(), IRPA);
+    for (auto &[MF, Patcher] : RC.IRPatchers) {
+      if (!Patcher->isMutated())
+        continue;
+      Patcher->finalize();
+      TargetFAM.invalidate(Patcher->getFunction(), IRPA);
+    }
   }
 
   // Every injected payload that was going to reference a device-side
