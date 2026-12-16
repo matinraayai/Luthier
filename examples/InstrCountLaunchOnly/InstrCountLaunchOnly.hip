@@ -84,22 +84,6 @@ struct InstrCountTool
     : public luthier::Tool<InstrCountTool, llvm::MachineFunction> {
   using Tool::Tool;
 
-  /// Device-accessible buffer to count instructions on the running
-  /// kernel.
-  __attribute__((device)) static uint64_t Counter;
-
-  /// Used to count the number of vector instructions executed. If 
-  /// \c CountWaveFrontLevel is set to \c true then the value of the
-  /// execute mask is counted as the number of instructions; Otherwise,
-  /// the instruction is counted iff a single active thread executes
-  /// it.
-  __attribute__((device, used)) static void
-  countInstructionsVector(bool CountWaveFrontLevel);
-
-  /// Used to count the number of scalar instructions (i.e.,
-  /// instructions that execute regardless of the execute mask).
-  __attribute__((device, used)) static void countInstructionsScalar();
-
   /// TEMPORARY (profiling): sets MODE.DISABLE_PERF so the wave's SQ perf
   /// counters stay off until a profiled region turns them back on.
   __attribute__((device, used)) static void disablePerfCounters();
@@ -107,19 +91,6 @@ struct InstrCountTool
   /// Per-tool CLI options. 
   struct Options {
     llvm::cl::OptionCategory Cat{"Instruction Count Tool Options"};
-
-    llvm::cl::opt<unsigned> InstrBeginInterval{
-        "instr-begin-interval",
-        llvm::cl::desc("Beginning of the instruction interval where to "
-                       "apply instrumentation, inclusive"),
-        llvm::cl::init(0), llvm::cl::NotHidden, llvm::cl::cat(Cat)};
-
-    llvm::cl::opt<unsigned> InstrEndInterval{
-        "instr-end-interval",
-        llvm::cl::desc("End of the instruction interval where to "
-                       "apply instrumentation, exclusive"),
-        llvm::cl::init(std::numeric_limits<unsigned>::max()),
-        llvm::cl::NotHidden, llvm::cl::cat(Cat)};
 
     llvm::cl::opt<unsigned> KernelBeginInterval{
         "kernel-begin-interval",
@@ -134,13 +105,6 @@ struct InstrCountTool
         llvm::cl::init(std::numeric_limits<unsigned>::max()),
         llvm::cl::NotHidden, llvm::cl::cat(Cat)};
 
-    llvm::cl::opt<bool> CountWavefrontLevel{
-        "count-wavefront-level",
-        llvm::cl::desc(
-            "Whether to count number of instructions at the wavefront "
-            "level or thread level"),
-        llvm::cl::init(false), llvm::cl::NotHidden, llvm::cl::cat(Cat)};
-
     llvm::cl::opt<bool> DemangleKernelNames{
         "demangle-kernel-names",
         llvm::cl::desc("Whether to demangle kernel names before printing"),
@@ -148,9 +112,7 @@ struct InstrCountTool
 
   } Opts;
 
-  /// Mutex to force serialize the launch of the kernels so that
-  /// only as single instrumented kernel is using the \c Counter buffer 
-  /// at the same time.
+  /// Mutex to force serialize the launch of the kernels.
   std::recursive_mutex Mutex;
 
   /// Number of kernels dispatched so far.
@@ -170,10 +132,6 @@ struct InstrCountTool
   /// on the first one, once HSA is up.
   std::unique_ptr<luthier::InstrumentationStack> InstrStack;
 
-  /// Cross-MF instruction index for the current \c runInstrumentationPass
-  /// sweep. Reset at the start of each per-dispatch pipeline.
-  unsigned NextInstrIdx = 0;
-
   //===---------------------------------------------------------------===//
   // PacketMonitorTrait callback. Called for every AQL packet submitted
   // on any intercepted queue.
@@ -192,35 +150,10 @@ struct InstrCountTool
                               luthier::PrototypeAnalysisManager &PAM);
 };
 
-
-__attribute__((device)) uint64_t InstrCountTool::Counter;
-
-__attribute__((device, used)) void
-InstrCountTool::countInstructionsVector(bool CountWaveFrontLevel) {
-  unsigned long long int ExecMask = __builtin_amdgcn_read_exec();
-  const uint32_t LaneId = __lane_id() + 1;
-  uint32_t FirstActiveThreadId = __ffsll(ExecMask);
-  uint32_t NumActiveThreads = __popcll(ExecMask);
-
-  if (FirstActiveThreadId == LaneId) {
-    if (CountWaveFrontLevel) {
-      if (NumActiveThreads > 0)
-        atomicAdd(&InstrCountTool::Counter, 1);
-    } else {
-      atomicAdd(&InstrCountTool::Counter, NumActiveThreads);
-    }
-  }
-}
-
-__attribute__((device, used)) void InstrCountTool::countInstructionsScalar() {
-  atomicAdd(&InstrCountTool::Counter, 1ULL);
-}
-
 __attribute__((device, used)) void InstrCountTool::disablePerfCounters() {
   // hwreg(HW_REG_MODE, 26, 1) = MODE.DISABLE_PERF on GFX9.
   __builtin_amdgcn_s_setreg(1 | (26 << 6) | (0 << 11), 1);
 }
-
 
 LUTHIER_DEFINE_TOOL_OFFLOAD_PARSER_HANDLES(InstrCountTool)
 
@@ -239,117 +172,22 @@ static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
 llvm::PreservedAnalyses
 InstrCountTool::run(luthier::Prototype &P,
                     luthier::PrototypeAnalysisManager &PAM) {
-  llvm::Module &IModule = P.getInstrumentationModule();
-
-  // A device-function prototype is a callee the runtime resolver brought up
-  // for an already-instrumented kernel, and its code object is loaded under
-  // that kernel's. The tool's device globals belong to the kernel's code
-  // object: \c Counter is where its payloads already accumulate and where the
-  // host reads the total back from. Defining a second \c Counter here would
-  // give this callee its own counter — instructions it executes would go
-  // missing from the total — and the load fails outright anyway
-  // (\c HSA_STATUS_ERROR_VARIABLE_ALREADY_DEFINED) once the loader defines the
-  // enclosing kernel's copy into this executable.
-  //
-  // So demote them to declarations and let the loader bind them, exactly as
-  // \c PatchPCUsagesPass does for its resolver-table globals. Clearing
-  // \c dso_local is the part that matters for codegen: this runs before the
-  // instrumentation module's ISel, so ISel then picks GOT-indirect addressing
-  // by itself instead of the direct amdgpu-rel32 sequence, which cannot
-  // reference a symbol this object does not define.
-  {
-    auto &TargetMAM =
-        PAM.getResult<luthier::TargetModuleAnalysisManagerPrototypeProxy>(P)
-            .getManager();
-    const luthier::EntryPoint EP =
-        TargetMAM.getResult<luthier::InitialEntryPointAnalysis>(
-                     P.getTargetModule())
-            .getInitialEntryPoint();
-    if (!EP.isKernel()) {
-      // Every externally-visible device global the tool's module defines is
-      // one the enclosing kernel's code object already defines — \c Counter,
-      // the parser trait's \c DeviceCodeMarker pair, and the HIP per-TU
-      // \c __hip_cuid_* markers alike — so demote all of them rather than
-      // naming them one at a time. Local globals are private to this object
-      // and cannot collide, and the \c llvm.* metadata globals are not real
-      // definitions. \c PatchPCUsagesPass runs after this and re-establishes
-      // its seed globals as local definitions, which is what they have to be.
-      llvm::SmallPtrSet<llvm::Constant *, 8> Externalized;
-      for (llvm::GlobalVariable &GV : IModule.globals()) {
-        if (GV.isDeclaration() || GV.hasLocalLinkage() ||
-            GV.getName().starts_with("llvm."))
-          continue;
-        GV.setInitializer(nullptr);
-        GV.setLinkage(llvm::GlobalValue::ExternalLinkage);
-        GV.setVisibility(llvm::GlobalValue::DefaultVisibility);
-        GV.setDSOLocal(false);
-        Externalized.insert(&GV);
+  // TEMPORARY (profiling): turn the wave's SQ perf counters off at the very
+  // first instruction of the instrumented kernel.
+  if (LUTHIER_PERF_OFF_AT_KERNEL_START) {
+    P.forEachTargetMF(PAM, [&](llvm::MachineFunction &MF) {
+      if (MF.getFunction().getCallingConv() ==
+              llvm::CallingConv::AMDGPU_KERNEL &&
+          !MF.empty() && !MF.front().empty()) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(this->createInjectedPayload(
+            reinterpret_cast<const void *>(
+                &InstrCountTool::disablePerfCounters),
+            P, PAM, MF.front().front(),
+            llvm::ArrayRef<luthier::PayloadArg>{}));
       }
-      llvm::removeFromUsedLists(IModule, [&](llvm::Constant *C) {
-        return C && Externalized.contains(C->stripPointerCasts());
-      });
-    }
+    });
   }
-
-  NextInstrIdx = 0;
-  P.forEachTargetMF(PAM, [&](llvm::MachineFunction &MF) {
-    luthier::errs() << "[InstrCountTool] runInstrumentationPass for MF '"
-                    << MF.getName() << "' starting at instr idx "
-                    << NextInstrIdx << "\n";
-    unsigned StartIdx = NextInstrIdx;
-    auto *CountWavefrontLevelConstVal = llvm::ConstantInt::getBool(
-        IModule.getContext(), Opts.CountWavefrontLevel);
-    // TEMPORARY (profiling): turn the wave's SQ perf counters off at the very
-    // first instruction of the instrumented kernel.
-    if (LUTHIER_PERF_OFF_AT_KERNEL_START &&
-        MF.getFunction().getCallingConv() ==
-            llvm::CallingConv::AMDGPU_KERNEL &&
-        !MF.empty() && !MF.front().empty()) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(this->createInjectedPayload(
-          reinterpret_cast<const void *>(
-              &InstrCountTool::disablePerfCounters),
-          P, PAM, MF.front().front(), llvm::ArrayRef<luthier::PayloadArg>{}));
-    }
-    for (auto &MBB : MF) {
-      for (auto &MI : MBB) {
-        unsigned I = NextInstrIdx++;
-        if (I < Opts.InstrBeginInterval || I >= Opts.InstrEndInterval)
-          continue;
-
-        const void *HostHandle = nullptr;
-        llvm::SmallVector<luthier::PayloadArg, 1> Args;
-        if (luthier::isScalar(MI) || luthier::isLaneAccess(MI)) {
-          HostHandle = reinterpret_cast<const void *>(
-              &InstrCountTool::countInstructionsScalar);
-        } else {
-          HostHandle = reinterpret_cast<const void *>(
-              &InstrCountTool::countInstructionsVector);
-          Args.push_back(CountWavefrontLevelConstVal);
-        }
-        LUTHIER_REPORT_FATAL_ON_ERROR(
-            this->createInjectedPayload(HostHandle, P, PAM, MI, Args));
-      }
-    }
-    luthier::errs() << "[InstrCountTool] runInstrumentationPass for MF '"
-                    << MF.getName() << "' visited " << (NextInstrIdx - StartIdx)
-                    << " MI(s)\n";
-  });
-  llvm::PreservedAnalyses PA = llvm::PreservedAnalyses::none();
-  // Payload creation only adds functions to the instrumentation module and
-  // attaches instrumentation-point metadata to target MIs. No MachineFunction
-  // is created or destroyed, so every cached MachineFunctionAnalysis result —
-  // including the lifted target MIR this pass just walked — stays valid.
-  PA.preserve<luthier::TargetModuleAnalysisManagerPrototypeProxy>();
-  PA.preserve<luthier::TargetFunctionAnalysisManagerPrototypeProxy>();
-  PA.preserve<luthier::TargetMachineFunctionAnalysisManagerPrototypeProxy>();
-  PA.preserve<luthier::IModuleAnalysisManagerPrototypeProxy>();
-  PA.preserve<luthier::IModuleFunctionAnalysisManagerPrototypeProxy>();
-  PA.preserve<luthier::IModuleMachineFunctionAnalysisManagerPrototypeProxy>();
-  // Abandon the IPIP and callgraph because we had to calcluate them in code
-  // discovery
-  PA.abandon<luthier::InjectedPayloadAndInstPointAnalysis>();
-  PA.abandon<luthier::PrototypeCallGraphAnalysis>();
-  return PA;
+  return llvm::PreservedAnalyses::all();
 }
 
 //===----------------------------------------------------------------------===//
