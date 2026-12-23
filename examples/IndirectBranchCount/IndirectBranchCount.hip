@@ -78,7 +78,7 @@
 #define DEBUG_TYPE "luthier-indirect-branch-count-tool"
 
 struct IndirectBranchCountTool
-    : public luthier::Tool<IndirectBranchCountTool, llvm::MachineFunction> {
+    : public luthier::Tool<IndirectBranchCountTool> {
   using Tool::Tool;
 
   /// Number of indirect jumps (\c S_SETPC_B64 and \c S_SETPC_B64_return)
