@@ -36,6 +36,7 @@ namespace luthier {
 bool shouldImplicitReadExec(const llvm::MachineInstr &MI) {
   if (llvm::SIInstrInfo::isVALU(MI, true)) {
     switch (MI.getOpcode()) {
+    case llvm::AMDGPU::V_READFIRSTLANE_B32:
     case llvm::AMDGPU::V_READLANE_B32:
     case llvm::AMDGPU::SI_RESTORE_S32_FROM_VGPR:
     case llvm::AMDGPU::V_WRITELANE_B32:
