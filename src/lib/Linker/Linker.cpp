@@ -28,6 +28,10 @@
 #include <llvm/Support/Program.h>
 #include <llvm/Support/TimeProfiler.h>
 #include <llvm/Support/raw_ostream.h>
+#include <string>
+#include <vector>
+
+extern char **environ;
 
 namespace luthier::linker {
 
@@ -88,10 +92,24 @@ llvm::Error linkRelocatableToExecutable(llvm::ArrayRef<char> Code,
       "-o",    OutputPath, InputPath,
   };
 
+  // Don't let profilers/tools that inject themselves via the environment
+  // (e.g. rocprofv3, or the Luthier tool itself through LD_PRELOAD) follow us
+  // into the linker subprocess.
+  std::vector<std::string> EnvStorage;
+  for (char **E = environ; E && *E; ++E) {
+    llvm::StringRef KV(*E);
+    if (KV.starts_with("LD_PRELOAD=") || KV.starts_with("ROCP_") ||
+        KV.starts_with("ROCPROF") || // ROCPROF_* and ROCPROFILER_*
+        KV.starts_with("HSA_TOOLS_LIB=") || KV.starts_with("LUTHIER_ARGS="))
+      continue;
+    EnvStorage.emplace_back(KV);
+  }
+  llvm::SmallVector<llvm::StringRef, 64> Env(EnvStorage.begin(),
+                                             EnvStorage.end());
+
   std::string StderrStr;
   llvm::raw_string_ostream StderrOS(StderrStr);
-  int RetCode = llvm::sys::ExecuteAndWait(LLDPath, Args,
-                                          /*Env=*/std::nullopt,
+  int RetCode = llvm::sys::ExecuteAndWait(LLDPath, Args, Env,
                                           /*Redirects=*/{},
                                           /*SecondsToWait=*/0,
                                           /*MemoryLimit=*/0,

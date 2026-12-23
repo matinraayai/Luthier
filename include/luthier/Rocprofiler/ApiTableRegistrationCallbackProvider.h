@@ -234,6 +234,13 @@ public:
     if (!SuccessfullyRegistered)
       return;
 
+    /// The rocprofiler finalization check below is suppressed for now: at
+    /// process exit the tool is torn down (atToolFini) before rocprofiler-sdk
+    /// reports itself finalized, and in processes that never load HSA (e.g.
+    /// make) the callback never fires, so the check aborts on otherwise
+    /// clean exits. Define LUTHIER_CHECK_ROCPROFILER_FINI_ON_PROVIDER_DESTROY
+    /// to re-enable it.
+#ifdef LUTHIER_CHECK_ROCPROFILER_FINI_ON_PROVIDER_DESTROY
     int RocprofilerFiniStatus = 0;
     /// Abort rather than exit: this runs in a destructor that may execute
     /// during program shutdown, where exit() would re-enter the exit sequence.
@@ -272,6 +279,7 @@ public:
         "ApiTableRegistrationCallbackProvider destroyed while "
         "rocprofiler-sdk is not finalizing, but the "
         "registration callback was never invoked."));
+#endif
   }
 
   /// Checks whether rocprofiler-sdk has invoked the registration callback and

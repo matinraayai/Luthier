@@ -187,11 +187,13 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::eraseCodeObjectLocked(
   const auto Core = CoreApi.getTable();
   const auto AmdExtTbl = AmdExt.getTable();
 
-  // Invoke the cached global-destructor kernel ("amdgcn.device.fini"), if
-  // this record has one, while the executable is still alive.
-  if (R.DtorKernel)
-    E = llvm::joinErrors(std::move(E),
-                         launchSingleWorkItemKernelAndWait(R, *R.DtorKernel));
+  // The cached global-destructor kernel ("amdgcn.device.fini") is
+  // intentionally NOT launched for now: this path is usually reached from
+  // HIP's static teardown (__hipUnregisterFatBinary at exit), after
+  // rocprofiler-sdk/HSA have finalized, and creating the dispatch queue there
+  // segfaults inside rocprofiler's queue interception.
+  // TODO: re-enable once the launch can be skipped only when finalizing.
+  (void)R.DtorKernel;
 
   // Now that the destructor has had its chance to release whatever the
   // constructor allocated, stop listening on the hostcall buffers and free
@@ -223,6 +225,16 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::unloadAll() {
              << "[InstrumentedKernelLoaderAndLauncher] unloadAll: "
              << ByOriginal.size() << " kernel record(s), "
              << DeviceFuncRecords.size() << " device-function record(s)\n");
+  // Nothing was ever loaded (e.g. the tool was preloaded into a process that
+  // never initialized HSA, such as make or a compiler spawned by the app).
+  // Bail out before touching the HSA API table snapshot, which would report a
+  // fatal "Snapshot is not initialized" error from inside exit() and deadlock.
+  if (DeviceFuncRecords.empty() && ByOriginal.empty())
+    return llvm::Error::success();
+  if (!CoreApi.wasRegistrationCallbackInvoked())
+    return LUTHIER_MAKE_GENERIC_ERROR(
+        "unloadAll: instrumented records exist but the HSA core API table "
+        "snapshot was never initialized");
   llvm::Error E = llvm::Error::success();
   // Tear down device-function records first — they depend on the parent
   // kernel's globals (bound in via defineGlobalsOfPriorCodeObjects at load
