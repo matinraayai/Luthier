@@ -54,7 +54,7 @@
 #define DEBUG_TYPE "luthier-printf-test-tool"
 
 struct PrintfTestTool
-    : public luthier::Tool<PrintfTestTool, llvm::MachineFunction> {
+    : public luthier::Tool<PrintfTestTool> {
   using Tool::Tool;
 
   __attribute__((device, used)) static void printfPayload();

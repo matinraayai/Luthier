@@ -84,8 +84,7 @@ namespace luthier {
 /// \c InstrumentationPass for the
 /// payload-injection adapter cast to succeed — all of which \c Tool already
 /// supplies.
-/// \tparam TargetUnitT the instrumentation target unit (matches \c Tool's).
-template <typename Derived, typename TargetUnitT = llvm::MachineFunction>
+template <typename Derived>
 class InstrumentationPipelineTrait {
   /// Intrinsic registry storage
   IntrinsicProcessorRegistry Registry;

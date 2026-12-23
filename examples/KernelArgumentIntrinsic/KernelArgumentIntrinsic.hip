@@ -60,7 +60,7 @@
 #define DEBUG_TYPE "luthier-kernarg-instrinsic"
 
 struct KernelArgumentIntrinsicTool
-    : public luthier::Tool<KernelArgumentIntrinsicTool, llvm::MachineFunction> {
+    : public luthier::Tool<KernelArgumentIntrinsicTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],

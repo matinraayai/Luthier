@@ -68,7 +68,7 @@
 #define DEBUG_TYPE "luthier-example-lds-bank-conflict"
 
 struct LDSBankConflictTool
-    : public luthier::Tool<LDSBankConflictTool, llvm::MachineFunction> {
+    : public luthier::Tool<LDSBankConflictTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],

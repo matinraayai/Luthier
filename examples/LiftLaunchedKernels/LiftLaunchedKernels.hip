@@ -57,7 +57,7 @@
 #define DEBUG_TYPE "luthier-lift-launched-kernels-tool"
 
 struct LiftLaunchedKernelsTool
-    : public luthier::Tool<LiftLaunchedKernelsTool, llvm::MachineFunction> {
+    : public luthier::Tool<LiftLaunchedKernelsTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],

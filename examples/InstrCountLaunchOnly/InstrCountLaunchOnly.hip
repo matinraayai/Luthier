@@ -81,7 +81,7 @@
 #define LUTHIER_PERF_OFF_AT_KERNEL_START 0
 
 struct InstrCountTool
-    : public luthier::Tool<InstrCountTool, llvm::MachineFunction> {
+    : public luthier::Tool<InstrCountTool> {
   using Tool::Tool;
 
   /// TEMPORARY (profiling): sets MODE.DISABLE_PERF so the wave's SQ perf

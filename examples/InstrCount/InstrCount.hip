@@ -78,7 +78,7 @@
 #define LUTHIER_PERF_OFF_AT_KERNEL_START 1
 
 struct InstrCountTool
-    : public luthier::Tool<InstrCountTool, llvm::MachineFunction> {
+    : public luthier::Tool<InstrCountTool> {
   using Tool::Tool;
 
   /// Device-accessible buffer to count instructions on the running

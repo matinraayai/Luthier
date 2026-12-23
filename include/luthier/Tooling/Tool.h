@@ -71,12 +71,12 @@ namespace luthier {
 /// \b never through the live (wrapped) API table. Call each snapshot's
 /// \c forceTriggerApiTableCallback method to force initialize the snapshot
 /// tables before using them if needed.
-template <typename Derived, typename TargetUnitT = llvm::MachineFunction>
+template <typename Derived>
 class Tool : public Singleton<Derived>,
              public LoadedCodeObjectCacheTrait<Derived>,
              public ToolDeviceCodeOffloadParserTrait<Derived>,
              public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
-             public InstrumentationPipelineTrait<Derived, TargetUnitT>,
+             public InstrumentationPipelineTrait<Derived>,
              public PacketMonitorTrait<Derived> {
 public:
   Tool(typename Singleton<Derived>::CreationKey,
@@ -91,8 +91,7 @@ public:
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
             RocprofilerLib, CoreApi, AmdExt, VenLoader, Err),
-        InstrumentationPipelineTrait<Derived, TargetUnitT>(CoreApi, AmdExt,
-                                                           VenLoader),
+        InstrumentationPipelineTrait<Derived>(CoreApi, AmdExt, VenLoader),
         PacketMonitorTrait<Derived>(RocprofilerLib, CoreApi, AmdExt, VenLoader,
                                     Err) {}
 

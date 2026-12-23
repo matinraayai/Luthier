@@ -61,7 +61,7 @@
 namespace {
 
 struct KernelInstrumentTool
-    : public luthier::Tool<KernelInstrumentTool, llvm::MachineFunction> {
+    : public luthier::Tool<KernelInstrumentTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],

@@ -67,7 +67,7 @@
 #define DEBUG_TYPE "luthier-opcode-hist-tool"
 
 struct OpcodeHistogramTool
-    : public luthier::Tool<OpcodeHistogramTool, llvm::MachineFunction> {
+    : public luthier::Tool<OpcodeHistogramTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],
