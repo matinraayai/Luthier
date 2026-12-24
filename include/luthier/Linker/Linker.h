@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-/// \file Linker.h
-/// Defines wrappers around LLD linking functionality used by Luthier.
+/// \file
+/// Defines wrappers around LLD linking functionality.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_LINKER_LINKER_H
 #define LUTHIER_LINKER_LINKER_H
@@ -27,7 +27,7 @@ namespace luthier::linker {
 /// using LLD, which can then be loaded into the HSA runtime.
 /// \param [in] Code the relocatable ELF file bytes
 /// \param [out] Out the linked executable bytes
-/// \return an \c llvm::Error indicating the success or failure of the operation
+/// \return \c llvm::Error indicating the success or failure of the operation
 llvm::Error linkRelocatableToExecutable(llvm::ArrayRef<char> Code,
                                         llvm::SmallVectorImpl<char> &Out);
 

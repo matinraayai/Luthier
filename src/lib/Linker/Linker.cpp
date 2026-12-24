@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-/// \file Linker.cpp
+/// \file
 /// Implements linking of relocatable AMDGPU ELF objects into executable shared
 /// objects by invoking ld.lld as a subprocess, avoiding the global cl::opt
 /// state reset that lld::lldMain causes when called in-process.
@@ -63,7 +63,9 @@ llvm::Error linkRelocatableToExecutable(llvm::ArrayRef<char> Code,
   llvm::SmallString<128> OutputPath(TmpDir);
   llvm::sys::path::append(OutputPath, "output.so");
 
-  // Locate ld.lld
+  /// Locate ld.lld and invoke it as a subprocess, because for some reason
+  /// LLD devs haven't figured out a way to invoke the linker API without
+  /// resetting the global \c cl::opt
   std::string LLDPath;
   {
     llvm::SmallString<128> Candidate(LUTHIER_LLVM_TOOLS_BINARY_DIR);
@@ -82,7 +84,6 @@ llvm::Error linkRelocatableToExecutable(llvm::ArrayRef<char> Code,
     LLDPath = std::move(*LLDPathOrErr);
   }
 
-  // Invoke ld.lld as a subprocess so it cannot reset the global cl::opt state
   llvm::SmallVector<llvm::StringRef, 8> Args = {
       LLDPath, "-shared",  "--unresolved-symbols=ignore-all",
       "-o",    OutputPath, InputPath,
@@ -90,12 +91,18 @@ llvm::Error linkRelocatableToExecutable(llvm::ArrayRef<char> Code,
 
   std::string StderrStr;
   llvm::raw_string_ostream StderrOS(StderrStr);
-  int RetCode = llvm::sys::ExecuteAndWait(LLDPath, Args,
-                                          /*Env=*/std::nullopt,
-                                          /*Redirects=*/{},
-                                          /*SecondsToWait=*/0,
-                                          /*MemoryLimit=*/0,
-                                          /*ErrMsg=*/&StderrStr);
+  int RetCode = llvm::sys::ExecuteAndWait(
+      LLDPath, Args,
+      /// Pass through only the bare minimum environment variables to the
+      /// subprocess. This is to mainly prevent rocprofv3 and its tools from
+      /// re-initializing and following LLD's execution
+      /*Env=*/
+      {{("LD_LIBRARY_PATH=" + llvm::Twine(std::getenv("LD_LIBRARY_PATH")))
+            .str()}},
+      /*Redirects=*/{},
+      /*SecondsToWait=*/0,
+      /*MemoryLimit=*/0,
+      /*ErrMsg=*/&StderrStr);
   if (RetCode != 0)
     return LUTHIER_MAKE_ERROR(
         GenericLuthierError, llvm::formatv("ld.lld failed (exit code {0}): {1}",
