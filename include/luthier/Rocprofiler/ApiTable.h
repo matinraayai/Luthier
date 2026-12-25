@@ -58,6 +58,11 @@
 #include <rocprofiler-sdk/experimental/spm.h>
 #endif
 
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 6, 0)
+#include <rocprofiler-sdk/experimental/range_replay.h>
+#include <rocprofiler-sdk/experimental/synchronize_contexts.h>
+#endif
+
 #if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 0, 0)
 /* rocprofiler-sdk/agent.h */
 LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_query_available_agents)
@@ -217,6 +222,32 @@ LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
     ROCPROFILER_SDK_VERSION < ROCPROFILER_SDK_COMPUTE_VERSION(1, 3, 0)
 /* rocprofiler-sdk/spm.h */
 LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_configure_spm_service)
+#endif
+
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 4, 2)
+/* rocprofiler-sdk/dispatch_counting_service.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_dispatch_counting_service_set_agents)
+/* rocprofiler-sdk/experimental/spm.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_configure_spm_device_counting_service)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_spm_dispatch_counting_service_set_agents)
+#endif
+
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 6, 0)
+/* rocprofiler-sdk/experimental/range_replay.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_begin)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_end)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_range_replay_get_host_pass)
+#if !defined(ROCPROFILER_RANGE_REPLAY_NO_HOST_BEGIN_MACRO)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_host_jmpbuf)
+#endif
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_range_replay_host_track_memory)
+/* rocprofiler-sdk/experimental/synchronize_contexts.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_synchronize_context)
 #endif
 
 #undef LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY
