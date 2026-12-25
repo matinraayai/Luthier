@@ -1,4 +1,4 @@
-//===-- HipError.cpp - Luthier HIP Error Type -----------------------------===//
+//===-- RocprofilerLibrary.cpp --------------------------------------------===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,24 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-///
 /// \file
-/// Implements the \c luthier::HipError class.
+/// Implements utilities for opening the rocprofiler-sdk library.
 //===----------------------------------------------------------------------===//
-#include <luthier/HIP/HipError.h>
+#include "luthier/Rocprofiler/RocprofilerLibrary.h"
 
-namespace luthier::hip {
+namespace luthier::rocprofiler {
 
-char HipError::ID = 0;
-
-void HipError::log(llvm::raw_ostream &OS) const {
-  OS << "HIP ";
-  if (Error.has_value())
-    OS << "error code " << static_cast<int>(*Error);
-  else
-    OS << "error";
-  OS << " encountered";
-  logErrorContext(OS);
+llvm::Expected<DynamicLibrary> openRocprofilerSdkLibrary(Lmid_t Lmid) {
+  return DynamicLibrary::openInNamespace(Lmid, "librocprofiler-sdk.so",
+                                         RTLD_NOW | RTLD_LOCAL);
 }
 
-} // namespace luthier::hip
+} // namespace luthier::rocprofiler
