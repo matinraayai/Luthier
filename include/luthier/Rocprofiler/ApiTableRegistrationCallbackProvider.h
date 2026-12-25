@@ -51,43 +51,7 @@ protected:
   static void apiRegistrationCallback(rocprofiler_intercept_table_t Type,
                                       uint64_t LibVersion, uint64_t LibInstance,
                                       void **Tables, uint64_t NumTables,
-                                      void *Data) noexcept {
-    (void)Singleton<Derived>::withInstance([&](Derived &) {
-      if (NumTables != ApiTableEnumInfo<TableType>::NumApiTables) {
-        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
-            llvm::formatv("Expected rocprofiler to register {0} API table(s), "
-                          "instead got {1}",
-                          ApiTableEnumInfo<TableType>::NumApiTables,
-                          NumTables)));
-      }
-      if (Type != TableType) {
-        LUTHIER_REPORT_FATAL_ON_ERROR(
-            LUTHIER_MAKE_ROCPROFILER_ERROR(llvm::formatv(
-                "Expected to get API table of type {0}, but instead got "
-                "{1}",
-                TableType, Type)));
-      }
-      if (Tables == nullptr) {
-        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
-            "API tables passed by rocprofiler is nullptr"));
-      }
-
-      llvm::ArrayRef TablesAsArrayRef(
-          reinterpret_cast<
-              typename ApiTableEnumInfo<TableType>::ApiTableType **>(Tables),
-          NumTables);
-
-      for (const auto *Table : TablesAsArrayRef) {
-        if (!Table) {
-          LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
-              "API table passed by rocprofiler is nullptr"));
-        }
-      }
-
-      *static_cast<CallbackType *>(Data)(TablesAsArrayRef, LibVersion,
-                                         LibInstance);
-    });
-  }
+                                      void *Data) noexcept;
 public:
   /// Registers the \p CB to be invoked by rocprofiler-sdk when the API
   /// table is registered and \c Derived is initialized
@@ -116,6 +80,49 @@ public:
 
   virtual ~ApiTableRegistrationCallbackProvider() = default;
 };
+
+template <typename Derived, rocprofiler_intercept_table_t TableType>
+  requires std::is_base_of_v<Derived, Singleton<Derived>>
+void ApiTableRegistrationCallbackProvider<Derived, TableType>::
+    apiRegistrationCallback(rocprofiler_intercept_table_t Type,
+                            uint64_t LibVersion, uint64_t LibInstance,
+                            void **Tables, uint64_t NumTables,
+                            void *Data) noexcept {
+  (void)Singleton<Derived>::withInstance([&](Derived &) {
+    if (NumTables != ApiTableEnumInfo<TableType>::NumApiTables) {
+      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
+          llvm::formatv("Expected rocprofiler to register {0} API table(s), "
+                        "instead got {1}",
+                        ApiTableEnumInfo<TableType>::NumApiTables, NumTables)));
+    }
+    if (Type != TableType) {
+      LUTHIER_REPORT_FATAL_ON_ERROR(
+          LUTHIER_MAKE_ROCPROFILER_ERROR(llvm::formatv(
+              "Expected to get API table of type {0}, but instead got "
+              "{1}",
+              TableType, Type)));
+    }
+    if (Tables == nullptr) {
+      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
+          "API tables passed by rocprofiler is nullptr"));
+    }
+
+    llvm::ArrayRef TablesAsArrayRef(
+        reinterpret_cast<ApiTableEnumInfo<TableType>::ApiTableType **>(
+            Tables),
+        NumTables);
+
+    for (const auto *Table : TablesAsArrayRef) {
+      if (!Table) {
+        LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
+            "API table passed by rocprofiler is nullptr"));
+      }
+    }
+
+    *static_cast<CallbackType *>(Data)(TablesAsArrayRef, LibVersion,
+                                       LibInstance);
+  });
+}
 
 } // namespace luthier::rocprofiler
 
