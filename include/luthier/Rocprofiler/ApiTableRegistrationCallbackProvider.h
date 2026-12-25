@@ -93,6 +93,9 @@ protected:
   /// table is registered and \c Derived is initialized
   /// \note The \p CB reference must remain valid while \c Derived is
   /// initialized and waiting for API registration
+  /// \see rocprofiler_at_intercept_table_registration
+  /// \return \c llvm::Error indicating whether the callback was registered
+  /// successfully or not
   llvm::Error registerCallback(const CallbackType &CB) {
     return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
