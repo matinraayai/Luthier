@@ -24,20 +24,11 @@
 
 namespace luthier::rocprofiler {
 
-/// \brief Primary template (customization point) providing static information
-/// about a \c rocprofiler_intercept_table_t: its concrete C API table type
-/// (\c ApiTableType), the number of tables rocprofiler-sdk registers for it
-/// (\c NumApiTables), a human-readable \c ApiTableName
-///
-/// \details This is the single seam carrying all HSA/HIP-specific knowledge.
-/// The base \c ApiTableRegistrationCallbackProvider depends only on this
-/// declaration, so it remains free of HSA and HIP headers. Each library
-/// provides its own specialization:
-///   - \c HsaApiTableEnumInfo.h specializes \c ROCPROFILER_HSA_TABLE
-///   - \c HipApiTableEnumInfo.h specializes the \c ROCPROFILER_HIP_*_TABLE
-///     entries
-/// Include the relevant specialization header (transitively, via the matching
-/// snapshot/installer header) before instantiating a provider for that table.
+/// \brief Primary template providing static information about a
+/// \c rocprofiler_intercept_table_t:
+/// \li Its concrete C API table type (\c ApiTableType)
+/// \li The number of tables rocprofiler-sdk registers for it (\c NumApiTables)
+/// \li A human-readable \c ApiTableName
 template <rocprofiler_intercept_table_t TableType> struct ApiTableEnumInfo;
 
 } // namespace luthier::rocprofiler

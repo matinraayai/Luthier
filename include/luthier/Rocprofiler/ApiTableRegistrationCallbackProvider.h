@@ -88,7 +88,7 @@ protected:
                                          LibInstance);
     });
   }
-
+public:
   /// Registers the \p CB to be invoked by rocprofiler-sdk when the API
   /// table is registered and \c Derived is initialized
   /// \note The \p CB reference must remain valid while \c Derived is
@@ -107,7 +107,6 @@ protected:
                       ApiTableEnumInfo<TableType>::ApiTableName));
   }
 
-public:
   /// Constructor
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
   /// used for registering callbacks with rocprofiler-sdk

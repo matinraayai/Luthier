@@ -14,9 +14,8 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file
-/// Defines the HSA API table snapshot classes that capture a snapshot of the
-/// HSA API table (or its extension tables) when registered with
-/// rocprofiler-sdk.
+/// Defines classes that capture a snapshot of the HSA API table (or its
+/// extension tables) when registered with rocprofiler-sdk.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_ROCPROFILER_HSA_API_TABLE_SNAPSHOT_H
 #define LUTHIER_ROCPROFILER_HSA_API_TABLE_SNAPSHOT_H
@@ -26,50 +25,35 @@
 
 namespace luthier::rocprofiler {
 
-/// \brief Provides a snapshot of the HSA API table to other components
-/// using rocprofiler-sdk
-/// \details To invoke HSA methods inside a Luthier tool without them being
-/// recursively intercepted by the tool's wrapper functions, components must
-/// request a shared snapshot of the HSA API table from rocprofiler-sdk before
-/// proceeding to install wrappers during their initialization stage.
-/// To obtain the API table snapshot from rocprofiler-sdk a tool must invoke
-/// \c HsaApiTableSnapshot::requestSnapshot before its other components are
-/// initialized. \n
-/// \c requestSnapshot returns an instance of <tt>HsaApiTableSnapshot</tt>,
-/// which can be passed by reference to other components of the tool.
-/// \note It goes without saying that any components that depend on the
-/// snapshot must be destroyed before the snapshot instance.
-/// \note The instance of \c HsaApiTableSnapshot must be preserved by the tool
-/// until either the HSA API tables have been provided by rocprofiler-sdk,
-/// or after rocprofiler-sdk has started finalizing the tool. Failure to do so
-/// will result in a fatal error. The snapshot will not raise a fatal error if
-/// a crash has happened in the program before rocprofiler-sdk gets a chance to
-/// invoke the provided HSA API table callback
-template <typename HsaApiTableType>
-class HsaApiTableSnapshot final
-    : public ApiTableRegistrationCallbackProvider<ROCPROFILER_HSA_TABLE> {
-private:
+/// \brief A class for requesting a snapshot of an HSA API table from \c
+/// Provider when it is registered with rocprofiler-sdk
+template <typename Provider, typename HsaApiTableType>
+  requires std::is_base_of_v<Provider, ApiTableRegistrationCallbackProvider<
+                                           Provider, ROCPROFILER_HSA_TABLE>>
+class HsaApiTableSnapshot {
+  using CallbackType =
+      ApiTableRegistrationCallbackProvider<Provider,
+                                           ROCPROFILER_HSA_TABLE>::CallbackType;
+  /// Callback storage location
+  CallbackType CB;
   /// Where the snapshot of the HSA API Table is stored
   HsaApiTableType ApiTable{};
 
 public:
-  /// On initialization, requests a snapshot of the HSA API table to be provided
-  /// by rocprofiler-sdk
+  /// Requests a snapshot of the HSA API table from \c Provider when
+  /// it is registered with rocprofiler-sdk
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
-  /// \param RocprofilerLib the rocprofiler-sdk library of the target
-  /// application; Must outlive this object
+  /// \note \c Provider must be initialized prior to this call otherwise
+  /// it will not register the callback with rocprofiler-sdk
   /// \param Err an external \c llvm::Error that will hold any errors
   /// encountered by the constructor
-  explicit HsaApiTableSnapshot(const DynamicLibrary &RocprofilerLib,
-                               llvm::Error &Err)
-      : ApiTableRegistrationCallbackProvider(
-            [this](llvm::ArrayRef<::HsaApiTable *> Tables, uint64_t, uint64_t) {
-              /// Capture only the first registration. When the application
-              /// finalizes and re-initializes HSA, rocprofiler-sdk invokes this
-              /// callback again with a non-zero library instance, but the
-              /// runtime's function-pointer addresses are stable across the
-              /// cycle, so the first snapshot remains valid; ignore re-fires.
-              if (this->wasRegistrationCallbackInvoked())
+  /// \see rocprofiler_at_intercept_table_registration
+  /// \see ApiTableRegistrationCallbackProvider
+  explicit HsaApiTableSnapshot(llvm::Error &Err)
+      : CB(
+            [this](llvm::ArrayRef<::HsaApiTable *> Tables, uint64_t, uint64_t Instance) {
+              /// Capture only the first registration
+              if (Instance > 0)
                 return;
               if (Tables.empty())
                 LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
@@ -114,63 +98,67 @@ public:
                         "Failed to correctly copy the HSA {0} extension",
                         hsa::ApiTableInfo<HsaApiTableType>::Name)));
               }
-            },
-            RocprofilerLib, Err) {
-    /// Need to poulate the correct API table version here, otherwise the HSA
-    /// copy table routine will fail
+            }) {
+    llvm::ErrorAsOutParameter EAO(Err);
+    /// Populate the correct API table version in the constructor for the
+    /// HSA copy table routine
     ApiTable.version.major_id = hsa::ApiTableInfo<HsaApiTableType>::MajorVer;
     ApiTable.version.step_id = hsa::ApiTableInfo<HsaApiTableType>::StepVer;
     ApiTable.version.minor_id = hsa::ApiTableInfo<HsaApiTableType>::MinorVer;
+    Err = Singleton<Provider>::withInstance([&](Provider P) {
+      return P.registerCallback(CB);
+    });
   };
 
-  /// \returns the API table snapshot; Will report a fatal error if the snapshot
-  /// has not been initialized by rocprofiler-sdk
+  /// \returns the API table snapshot
   hsa::ApiTableContainer<HsaApiTableType> getTable() const {
-    LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-        wasRegistrationCallbackInvoked(), "Snapshot is not initialized"));
     return hsa::ApiTableContainer(ApiTable);
   }
 
-  ~HsaApiTableSnapshot() override = default;
+  ~HsaApiTableSnapshot() = default;
 };
 
 /// \brief Similar to \c HsaApiTableSnapshot but instead requests a snapshot
-/// of an \c hsa_extension_t API table from HSA once the HSA API table has
+/// of \c hsa_extension_t API table from HSA once the HSA API table has
 /// been registered
+/// \tparam Provider the \c Singleton which provides the rocprofiler-sdk
+/// callback service
 /// \tparam ExtensionType enum for the type of extension to be requested from
 /// HSA
 /// \tparam ExtensionApiTableType type of the table corresponding to that
 /// extension; By default, \c hsa::ExtensionApiTableInfo is used to query the
 /// latest version of the extension available from the HSA library the tool
 /// was compiled against
-template <hsa_extension_t ExtensionType,
+template <typename Provider, hsa_extension_t ExtensionType,
           typename ExtensionApiTableType =
               typename hsa::ExtensionApiTableInfo<ExtensionType>::TableType>
-class HsaExtensionTableSnapshot final
-    : public ApiTableRegistrationCallbackProvider<ROCPROFILER_HSA_TABLE> {
-
+requires std::is_base_of_v<Provider, ApiTableRegistrationCallbackProvider<
+                                         Provider, ROCPROFILER_HSA_TABLE>>
+class HsaExtensionTableSnapshot {
+  using CallbackType =
+    ApiTableRegistrationCallbackProvider<Provider,
+                                         ROCPROFILER_HSA_TABLE>::CallbackType;
+  /// Callback storage location
+  CallbackType CB;
+  /// Table's storage
   ExtensionApiTableType ExtensionTable{};
 
 public:
-  /// On initialization, requests a snapshot of the \c ExtensionType from the
-  /// HSA library to be provided once the HSA API table has been captured
-  /// by rocprofiler-sdk
+  /// Requests a snapshot of the \c ExtensionType from the HSA library to be
+  /// provided once the HSA API table has been captured by rocprofiler-sdk
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
-  /// \param RocprofilerLib the rocprofiler-sdk library of the target
-  /// application; Must outlive this object
+  /// \note \c Provider must be initialized prior to this call otherwise
+  /// it will not register the callback with rocprofiler-sdk
   /// \param Err an external \c llvm::Error that will hold any errors
   /// encountered by the constructor
-  explicit HsaExtensionTableSnapshot(const DynamicLibrary &RocprofilerLib,
-                                     llvm::Error &Err)
-      : ApiTableRegistrationCallbackProvider(
+  /// \see rocprofiler_at_intercept_table_registration
+  /// \see ApiTableRegistrationCallbackProvider
+  explicit HsaExtensionTableSnapshot(llvm::Error &Err)
+      : CB(
             [this](llvm::ArrayRef<::HsaApiTable *> Tables, uint64_t,
                    uint64_t Instance) {
-              /// Query the extension only on the first registration. When the
-              /// application finalizes and re-initializes HSA, rocprofiler-sdk
-              /// invokes this callback again with \c Instance > 0, but the
-              /// runtime's function-pointer addresses are stable across the
-              /// cycle, so the first snapshot remains valid; ignore re-fires.
-              if (this->wasRegistrationCallbackInvoked())
+              /// Capture only the first registration
+              if (Instance > 0)
                 return;
               if (Tables.empty())
                 LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
@@ -201,34 +189,23 @@ public:
                     "Captured HSA API table doesn't have "
                     "hsa_system_get_major_extension_table function"));
               }
-              /// Use \c hsa_system_get_major_extension_table (explicit length)
-              /// rather than \c hsa_system_get_extension_table. The latter
-              /// derives the table size from the (major, minor) version by
-              /// name-matching a pfn struct (e.g. "hsa_ext_images_1_00_pfn_t"),
-              /// whose major (1) disagrees with the major rocprofiler checks
-              /// the request against (the API-table major, e.g. 2 for images
-              /// and the finalizer) — so that path is unusable for those
-              /// extensions. Passing \c sizeof(ExtensionTable) as the length
-              /// also bounds the runtime's copy to our struct, so a newer
-              /// runtime table can never overflow \c ExtensionTable.
               LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
                   Table.core_->hsa_system_get_major_extension_table_fn(
                       ExtensionType,
                       hsa::ExtensionApiTableInfo<ExtensionType>::MajorVer,
                       sizeof(ExtensionTable), &ExtensionTable),
                   "Failed to get the extension table"));
-            },
-            RocprofilerLib, Err) {};
+            }) {
+    llvm::ErrorAsOutParameter EAO(Err);
 
-  ~HsaExtensionTableSnapshot() override = default;
+    Err = Singleton<Provider>::withInstance(
+        [&](Provider P) { return P.registerCallback(CB); });
+  };
 
-  /// \returns the extension table snapshot; Will report a fatal error if the
-  /// snapshot has not been initialized by rocprofiler-sdk
-  const ExtensionApiTableType &getTable() const {
-    LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-        wasRegistrationCallbackInvoked(), "Snapshot is not initialized"));
-    return ExtensionTable;
-  }
+  ~HsaExtensionTableSnapshot() = default;
+
+  /// \returns the extension table snapshot
+  const ExtensionApiTableType &getTable() const { return ExtensionTable; }
 };
 
 } // namespace luthier::rocprofiler

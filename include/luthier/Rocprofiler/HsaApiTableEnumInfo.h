@@ -19,17 +19,13 @@
 #ifndef LUTHIER_ROCPROFILER_HSA_API_TABLE_ENUM_INFO_H
 #define LUTHIER_ROCPROFILER_HSA_API_TABLE_ENUM_INFO_H
 #include "luthier/Rocprofiler/ApiTableEnumInfo.h"
-#include <hsa/hsa.h>
 #include <hsa/hsa_api_trace.h>
 
-namespace luthier::rocprofiler {
-
-template <> struct ApiTableEnumInfo<ROCPROFILER_HSA_TABLE> {
+template <>
+struct luthier::rocprofiler::ApiTableEnumInfo<ROCPROFILER_HSA_TABLE> {
   using ApiTableType = ::HsaApiTable;
   constexpr static auto NumApiTables = 1;
   constexpr static auto ApiTableName = "HSA";
-};
-
-} // namespace luthier::rocprofiler
+}; // namespace luthier::rocprofiler
 
 #endif

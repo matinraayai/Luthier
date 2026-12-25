@@ -28,9 +28,13 @@ namespace luthier::rocprofiler {
 /// \brief Used to install wrapper functions around entries inside the HSA
 /// API table when it is registered with rocprofiler-sdk
 /// \tparam HsaApiTableType Type of the HSA API table to install wrappers for
-template <typename HsaApiTableType>
-class HsaApiTableWrapperInstaller final
-    : public ApiTableRegistrationCallbackProvider<ROCPROFILER_HSA_TABLE> {
+template <typename Provider, typename HsaApiTableType>
+class HsaApiTableWrapperInstaller {
+  using CallbackType =
+      ApiTableRegistrationCallbackProvider<Provider,
+                                           ROCPROFILER_HSA_TABLE>::CallbackType;
+
+  CallbackType CB;
 
   /// Installs a wrapper for an entry inside the \p Table
   /// \param Table the sub-table inside the \c ::HsaApiTable to install the
@@ -64,55 +68,50 @@ public:
   /// configuration
   /// \tparam Tuples Variadic tuple type for different entries to be wrapped
   /// in the target table
-  /// \param RocprofilerLib the rocprofiler-sdk library of the target
-  /// application; Must outlive this object
+  /// \param P the callback provider in charge of installing the
   /// \param Err an external \c llvm::Error that will hold any errors
   /// encountered in the constructor
   /// \param WrapperSpecs a variadic set of 3-entry tuples, with each tuple
   /// specifying an entry inside the target API table to be wrapped
   /// \sa installWrapperEntry
   template <typename... Tuples>
-  explicit HsaApiTableWrapperInstaller(const DynamicLibrary &RocprofilerLib,
-                                       llvm::Error &Err,
+  explicit HsaApiTableWrapperInstaller(Provider P, llvm::Error &Err,
                                        const Tuples &...WrapperSpecs)
-      : ApiTableRegistrationCallbackProvider(
-            [=, this](llvm::ArrayRef<::HsaApiTable *> Tables,
-                      uint64_t LibVersion, uint64_t LibInstance) -> void {
-              if (Tables.empty())
-                LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_ROCPROFILER_ERROR(
-                    "No tables were passed to the callback"));
-              /// Re-install the wrappers on every (re)registration. When the
-              /// application finalizes and re-initializes HSA, rocprofiler-sdk
-              /// invokes this callback again with \c LibInstance > 0 and hands
-              /// over a fresh table populated with the runtime's pristine
-              /// entries, so the wrappers must be re-applied. This is safe
-              /// because the callback fires during \c hsa_init, before the
-              /// table is in use.
-              constexpr auto RootAccessor = hsa::ApiTableInfo<
-                  HsaApiTableType>::PointerToMemberRootAccessor;
-              if (!hsa::apiTableHasEntry<HsaApiTableType>(*Tables[0])) {
-                LUTHIER_REPORT_FATAL_ON_ERROR(
-                    LUTHIER_MAKE_HSA_ERROR(llvm::formatv(
-                        "Captured HSA table doesn't support extension {0}",
-                        hsa::ApiTableInfo<HsaApiTableType>::Name)));
-              }
-              /// The entry being within the table's size does not guarantee
-              /// the runtime populated the sub-table pointer; an optional
-              /// extension the runtime doesn't provide leaves it null.
-              if ((Tables[0]->*RootAccessor) == nullptr) {
-                LUTHIER_REPORT_FATAL_ON_ERROR(
-                    LUTHIER_MAKE_HSA_ERROR(llvm::formatv(
-                        "Captured HSA table's {0} extension pointer is null",
-                        hsa::ApiTableInfo<HsaApiTableType>::Name)));
-              }
-              (installWrapperEntry(
-                   *(Tables[0]->*RootAccessor), std::get<0>(WrapperSpecs),
-                   std::get<1>(WrapperSpecs), std::get<2>(WrapperSpecs)),
-               ...);
-            },
-            RocprofilerLib, Err) {};
+      : CB([=, this](llvm::ArrayRef<::HsaApiTable *> Tables, uint64_t,
+                     uint64_t) -> void {
+          if (Tables.empty())
+            return;
+          /// Re-install the wrappers on every (re)registration. When the
+          /// application finalizes and re-initializes HSA, rocprofiler-sdk
+          /// invokes this callback again with \c LibInstance > 0 and hands
+          /// over a fresh table populated with the runtime's pristine
+          /// entries, so the wrappers must be re-applied. This is safe
+          /// because the callback fires during \c hsa_init, before the
+          /// table is in use.
+          constexpr auto RootAccessor =
+              hsa::ApiTableInfo<HsaApiTableType>::PointerToMemberRootAccessor;
+          if (!hsa::apiTableHasEntry<HsaApiTableType>(*Tables[0])) {
+            LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_HSA_ERROR(llvm::formatv(
+                "Captured HSA table doesn't support extension {0}",
+                hsa::ApiTableInfo<HsaApiTableType>::Name)));
+          }
+          /// The entry being within the table's size does not guarantee
+          /// the runtime populated the sub-table pointer; an optional
+          /// extension the runtime doesn't provide leaves it null.
+          if ((Tables[0]->*RootAccessor) == nullptr) {
+            LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_HSA_ERROR(llvm::formatv(
+                "Captured HSA table's {0} extension pointer is null",
+                hsa::ApiTableInfo<HsaApiTableType>::Name)));
+          }
+          (installWrapperEntry(
+               *(Tables[0]->*RootAccessor), std::get<0>(WrapperSpecs),
+               std::get<1>(WrapperSpecs), std::get<2>(WrapperSpecs)),
+           ...);
+        }) {
+    Err = P.registerCallback(CB);
+  };
 
-  ~HsaApiTableWrapperInstaller() override = default;
+  ~HsaApiTableWrapperInstaller() = default;
 };
 
 } // namespace luthier::rocprofiler
