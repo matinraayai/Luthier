@@ -22,21 +22,18 @@
 #define LUTHIER_ROCPROFILER_API_TABLE_REGISTRATION_CALLBACK_PROVIDER_H
 #include "luthier/Common/DynamicLibrary.h"
 #include "luthier/Common/ErrorCheck.h"
-#include "luthier/Common/GenericLuthierError.h"
-#include "luthier/LLVM/streams.h"
-#include "luthier/Rocprofiler/ApiTable.h"
+#include "luthier/Common/Singleton.h"
 #include "luthier/Rocprofiler/ApiTableEnumInfo.h"
 #include "luthier/Rocprofiler/RocprofilerError.h"
-#include <atomic>
-#include <exception>
-#include <mutex>
+#include "luthier/Rocprofiler/RocprofilerLibrary.h"
 #include <type_traits>
 
 namespace luthier::rocprofiler {
 
-/// \brief a \c Singleton trait used to request a callback to be invoked
-/// when an Api table is registered with rocprofiler-sdk and when \c Derived
-/// is initialized
+/// \brief a \c Singleton CRTP trait, allowing the \c Derived to request
+/// a callback from rocprofiler-sdk when an Api table is registered. The
+/// callback is only invoked when \c Derived is initialized to avoid any
+/// potential lifetime complications
 template <typename Derived, rocprofiler_intercept_table_t TableType>
   requires std::is_base_of_v<Derived, Singleton<Derived>>
 class ApiTableRegistrationCallbackProvider {
@@ -92,16 +89,10 @@ protected:
     });
   }
 
-public:
-  /// Constructor
-  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
-  /// used for registering callbacks with rocprofiler-sdk
-  explicit ApiTableRegistrationCallbackProvider(
-      const DynamicLibrary &RocprofilerLib)
-      : RocprofilerLib(RocprofilerLib) {};
-
   /// Registers the \p CB to be invoked by rocprofiler-sdk when the API
   /// table is registered and \c Derived is initialized
+  /// \note The \p CB reference must remain valid while \c Derived is
+  /// initialized and waiting for API registration
   llvm::Error registerCallback(const CallbackType &CB) {
     return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
@@ -112,6 +103,14 @@ public:
                       "rocprofiler-sdk",
                       ApiTableEnumInfo<TableType>::ApiTableName));
   }
+
+public:
+  /// Constructor
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  explicit ApiTableRegistrationCallbackProvider(
+      const DynamicLibrary &RocprofilerLib)
+      : RocprofilerLib(RocprofilerLib) {};
 
   virtual ~ApiTableRegistrationCallbackProvider() = default;
 };
