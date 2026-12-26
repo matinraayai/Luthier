@@ -24,7 +24,6 @@
 #include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/LuthierError.h"
-#include "luthier/HIP/HipError.h"
 #include "luthier/HSA/HsaError.h"
 #include "luthier/LLVM/LLVMError.h"
 #include "luthier/Rocprofiler/RocprofilerError.h"
@@ -41,7 +40,6 @@ using luthier::GenericLuthierError;
 using luthier::LLVMError;
 using luthier::LuthierError;
 using luthier::RocmLibraryError;
-using luthier::hip::HipError;
 using luthier::hsa::HsaError;
 using luthier::rocprofiler::RocprofilerError;
 
@@ -99,15 +97,7 @@ TEST(ErrorTest, RTTIDistinguishesSubclasses) {
     EXPECT_TRUE(E.isA<HsaError>());
     EXPECT_TRUE(E.isA<RocmLibraryError>());
     EXPECT_TRUE(E.isA<LuthierError>());
-    EXPECT_FALSE(E.isA<HipError>());
     EXPECT_FALSE(E.isA<GenericLuthierError>());
-    llvm::consumeError(std::move(E));
-  }
-  {
-    llvm::Error E = LUTHIER_MAKE_ERROR(HipError, "h", std::nullopt);
-    EXPECT_TRUE(E.isA<HipError>());
-    EXPECT_TRUE(E.isA<RocmLibraryError>());
-    EXPECT_FALSE(E.isA<HsaError>());
     llvm::consumeError(std::move(E));
   }
   {
@@ -185,12 +175,7 @@ TEST(ErrorTest, LogFormatHsaWithAndWithoutStatus) {
   EXPECT_EQ(NoStatus.find("error code"), std::string::npos) << NoStatus;
 }
 
-TEST(ErrorTest, LogFormatHipAndRocprofiler) {
-  std::string Hip =
-      render(LUTHIER_MAKE_ERROR(HipError, "hip-msg", hipErrorUnknown));
-  EXPECT_NE(Hip.find("HIP error code "), std::string::npos) << Hip;
-  EXPECT_NE(Hip.find("hip-msg"), std::string::npos) << Hip;
-
+TEST(ErrorTest, LogFormatRocprofiler) {
   std::string Rocp = render(LUTHIER_MAKE_ERROR(RocprofilerError, "rocp-msg",
                                                ROCPROFILER_STATUS_ERROR));
   EXPECT_NE(Rocp.find("Rocprofiler SDK error code "), std::string::npos)
@@ -310,18 +295,12 @@ TEST(ErrorTest, HsaCallAndPredicateChecks) {
   }
 }
 
-TEST(ErrorTest, HipAndRocprofilerCallChecksCaptureCallerLocation) {
-  expectSuccess(LUTHIER_HIP_CALL_ERROR_CHECK(hipSuccess, "ok"));
+TEST(ErrorTest, RocprofilerCallChecksCaptureCallerLocation) {
   expectSuccess(
       LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(ROCPROFILER_STATUS_SUCCESS, "ok"));
 
   // On failure the error's location is the caller (this file), not LLVM's
   // Error.h
-  ErrFields Hip =
-      fieldsOf(LUTHIER_HIP_CALL_ERROR_CHECK(hipErrorUnknown, "hip"));
-  ASSERT_TRUE(Hip.Matched);
-  EXPECT_TRUE(llvm::StringRef(Hip.File).ends_with("ErrorTest.cpp")) << Hip.File;
-
   ErrFields Rocp = fieldsOf(
       LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(ROCPROFILER_STATUS_ERROR, "rocp"));
   ASSERT_TRUE(Rocp.Matched);

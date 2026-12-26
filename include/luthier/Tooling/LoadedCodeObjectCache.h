@@ -13,8 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-///
-/// \file LoadedCodeObjectCache.h
+/// \file
 /// Defines a cache of parsed storage ELFs for each \c hsa_loaded_code_object_t
 /// the application has seen.
 //===----------------------------------------------------------------------===//
@@ -24,8 +23,7 @@
 #include "luthier/HSA/ApiTable.h"
 #include "luthier/HSA/hsa.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/CrashRecoveryContext.h>
@@ -46,10 +44,10 @@ protected:
   mutable std::recursive_mutex CacheMutex;
 
   /// HSA Core API snapshot
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApiTableSnapshot;
+  const hsa::ApiTableContainer<::CoreApiTable> CoreApiTableSnapshot;
 
   /// Loader API snapshot
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+  const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
       &VenLoaderSnapshot;
 
   /// Mapping between every loaded code object and its cached entry
@@ -64,8 +62,8 @@ protected:
 
 public:
   LoadedCodeObjectCache(
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+      hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &VenLoader);
 
   /// Queries whether \p LCO is cached or not
@@ -91,8 +89,6 @@ private:
   inline static decltype(hsa_executable_destroy)
       *UnderlyingHsaExecutableDestroyFn{};
 
-  std::unique_ptr<rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>
-      HsaWrapperInstaller;
 
   static hsa_status_t hsaExecutableLoadAgentCodeObjectWrapper(
       hsa_executable_t Executable, hsa_agent_t Agent,
@@ -118,7 +114,7 @@ private:
 
       llvm::ArrayRef<uint8_t> StorageMemory;
       LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetStorageMemory(
-                                        COC.VenLoaderSnapshot.getTable(), LCO)
+                                        COC.VenLoaderSnapshot, LCO)
                                         .moveInto(StorageMemory));
 
       /// Guard the copy against the host's storage buffer being unmapped
@@ -147,7 +143,7 @@ private:
 
       llvm::ArrayRef<uint8_t> LoadedMemory;
       LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetLoadedMemory(
-                                        COC.VenLoaderSnapshot.getTable(), LCO)
+                                        COC.VenLoaderSnapshot, LCO)
                                         .moveInto(LoadedMemory));
 
       std::lock_guard Lock(COC.CacheMutex);
@@ -168,14 +164,14 @@ private:
       auto &COC = static_cast<LoadedCodeObjectCacheTrait<Derived> &>(Self);
       llvm::SmallVector<hsa_loaded_code_object_t, 2> LCOs;
       LUTHIER_REPORT_FATAL_ON_ERROR(hsa::executableGetLoadedCodeObjects(
-          COC.VenLoaderSnapshot.getTable(), Executable, LCOs));
+          COC.VenLoaderSnapshot, Executable, LCOs));
       std::lock_guard Lock(COC.CacheMutex);
       for (hsa_loaded_code_object_t LCO : LCOs) {
         COC.LCOCache.erase(LCO);
 
         llvm::ArrayRef<uint8_t> LoadedMemory;
         LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetLoadedMemory(
-                                          COC.VenLoaderSnapshot.getTable(), LCO)
+                                          COC.VenLoaderSnapshot, LCO)
                                           .moveInto(LoadedMemory));
         COC.LoadedBaseToLCOMap.erase(LoadedMemory.data());
       }
@@ -184,25 +180,27 @@ private:
     return UnderlyingHsaExecutableDestroyFn(Executable);
   }
 
+  constexpr static auto HsaWrapperInstallerCallback =
+      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
+          std::make_tuple(
+              &::CoreApiTable::hsa_executable_load_agent_code_object_fn,
+              std::ref(UnderlyingHsaExecutableLoadAgentCodeObjectFn),
+              hsaExecutableLoadAgentCodeObjectWrapper),
+          std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
+                          std::ref(UnderlyingHsaExecutableDestroyFn),
+                          hsaExecutableDestroyWrapper));
+
 public:
   LoadedCodeObjectCacheTrait(
-      const DynamicLibrary &RocprofilerLib,
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+      hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &VenLoader,
       llvm::Error &Err)
-      : LoadedCodeObjectCache(CoreApi, VenLoader) {
+      : LoadedCodeObjectCache(std::move(CoreApi), VenLoader) {
     llvm::ErrorAsOutParameter EAO(Err);
-    HsaWrapperInstaller = std::make_unique<
-        rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>(
-        RocprofilerLib, Err,
-        std::make_tuple(
-            &::CoreApiTable::hsa_executable_load_agent_code_object_fn,
-            std::ref(UnderlyingHsaExecutableLoadAgentCodeObjectFn),
-            hsaExecutableLoadAgentCodeObjectWrapper),
-        std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
-                        std::ref(UnderlyingHsaExecutableDestroyFn),
-                        hsaExecutableDestroyWrapper));
+
+    Err = static_cast<Derived &>(*this).registerCallback(
+        HsaWrapperInstallerCallback);
   }
 
   ~LoadedCodeObjectCacheTrait() = default;

@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-/// \file Tool.h
-/// CRTP base class for Luthier tools.
+/// \file
+/// Defines the CRTP base class for standard Luthier instrumentation tools.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_TOOL_H
 #define LUTHIER_TOOLING_TOOL_H
@@ -22,7 +22,7 @@
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
 #include "luthier/PassPlugin/LuthierPassPlugin.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorRegistry.h"
 #include "luthier/ToolCodeGen/ToolDeviceCodeOffloadParser.h"
 #include "luthier/Tooling/InstrumentationPipelineTrait.h"
@@ -71,30 +71,66 @@ namespace luthier {
 /// \b never through the live (wrapped) API table. Call each snapshot's
 /// \c forceTriggerApiTableCallback method to force initialize the snapshot
 /// tables before using them if needed.
-template <typename Derived, typename TargetUnitT = llvm::MachineFunction>
-class Tool : public Singleton<Derived>,
+template <typename Derived>
+class Tool
+    : public Singleton<Derived>,
+             public rocprofiler::ApiTableRegistrationCallbackProvider<
+                 Derived, ROCPROFILER_HSA_TABLE>,
              public LoadedCodeObjectCacheTrait<Derived>,
              public ToolDeviceCodeOffloadParserTrait<Derived>,
              public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
-             public InstrumentationPipelineTrait<Derived, TargetUnitT>,
+             public InstrumentationPipelineTrait<Derived>,
              public PacketMonitorTrait<Derived> {
+  /// API table snapshots
+  ::CoreApiTable CoreTable;
+  ::AmdExtTable AmdExtTable;
+  hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType Loader;
+
+  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
+                     uint64_t LibVersion, uint64_t LibInstance)>
+      CoreApiTableCB =
+          rocprofiler::HsaApiTableSnapshot<::CoreApiTable>::create(CoreTable);
+
+  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
+                     uint64_t LibVersion, uint64_t LibInstance)>
+      AmdExtTableCB =
+          rocprofiler::HsaApiTableSnapshot<::AmdExtTable>::create(AmdExtTable);
+  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
+                     uint64_t LibVersion, uint64_t LibInstance)>
+      LoaderCB = rocprofiler::HsaExtensionTableSnapshot<
+          HSA_EXTENSION_AMD_LOADER>::create(Loader);
+
 public:
+  hsa::ApiTableContainer<::CoreApiTable> getCoreTable() {
+    return hsa::ApiTableContainer(CoreTable);
+  }
+
+  hsa::ApiTableContainer<::AmdExtTable> getAmdExtTable() {
+    return hsa::ApiTableContainer(AmdExtTable);
+  }
+
   Tool(typename Singleton<Derived>::CreationKey,
-       const DynamicLibrary &RocprofilerLib,
-       const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-       const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-       const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-           &VenLoader,
-       llvm::Error &Err)
-      : Singleton<Derived>(), LoadedCodeObjectCacheTrait<Derived>(
-                                  RocprofilerLib, CoreApi, VenLoader, Err),
+       const DynamicLibrary &RocprofilerLib, llvm::Error &Err)
+      : Singleton<Derived>(),
+        rocprofiler::ApiTableRegistrationCallbackProvider<
+            Derived, ROCPROFILER_HSA_TABLE>(RocprofilerLib),
+        LoadedCodeObjectCacheTrait<Derived>(getCoreTable(), Loader, Err),
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
-            RocprofilerLib, CoreApi, AmdExt, VenLoader, Err),
-        InstrumentationPipelineTrait<Derived, TargetUnitT>(CoreApi, AmdExt,
-                                                           VenLoader),
-        PacketMonitorTrait<Derived>(RocprofilerLib, CoreApi, AmdExt, VenLoader,
-                                    Err) {}
+            getCoreTable(), getAmdExtTable(), Loader, Err),
+        InstrumentationPipelineTrait<Derived>(getCoreTable(), getAmdExtTable(),
+                                              Loader),
+        PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(), Loader,
+                                    Err) {
+    llvm::ErrorAsOutParameter EAO(Err);
+    Err = static_cast<Derived *>(this)->registerCallback(CoreApiTableCB);
+    if (Err)
+      return;
+    Err = static_cast<Derived *>(this)->registerCallback(AmdExtTableCB);
+    if (Err)
+      return;
+    Err = static_cast<Derived *>(this)->registerCallback(LoaderCB);
+  }
 
   /// Convenience overload that takes a HIP host-shadow handle (the
   /// pointer used by HIP to reference a \c __device__ function from the

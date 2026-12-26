@@ -32,9 +32,9 @@
 #include "common/HsaApiTable.h"
 #include "common/ProviderTestAccess.h"
 
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
-#include "luthier/Rocprofiler/RocprofilerSdkLibrary.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/RocprofilerLibrary.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/Error.h>
@@ -73,20 +73,10 @@ const luthier::DynamicLibrary &rocprofilerLib() {
 static_assert(
     std::is_same_v<ApiTableEnumInfo<ROCPROFILER_HSA_TABLE>::ApiTableType,
                    ::HsaApiTable>);
-static_assert(std::is_same_v<
-              ApiTableEnumInfo<ROCPROFILER_HIP_RUNTIME_TABLE>::ApiTableType,
-              ::HipDispatchTable>);
-static_assert(std::is_same_v<
-              ApiTableEnumInfo<ROCPROFILER_HIP_COMPILER_TABLE>::ApiTableType,
-              ::HipCompilerDispatchTable>);
 static_assert(ApiTableEnumInfo<ROCPROFILER_HSA_TABLE>::NumApiTables == 1);
 
 TEST(RocprofilerTraits, EnumInfoNames) {
   EXPECT_STREQ(ApiTableEnumInfo<ROCPROFILER_HSA_TABLE>::ApiTableName, "HSA");
-  EXPECT_STREQ(ApiTableEnumInfo<ROCPROFILER_HIP_RUNTIME_TABLE>::ApiTableName,
-               "HIP Runtime");
-  EXPECT_STREQ(ApiTableEnumInfo<ROCPROFILER_HIP_COMPILER_TABLE>::ApiTableName,
-               "HIP Compiler");
 }
 
 //===----------------------------------------------------------------------===//

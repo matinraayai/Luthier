@@ -22,9 +22,9 @@
 //===----------------------------------------------------------------------===//
 #include "common/GpuAvailability.h"
 
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
-#include "luthier/Rocprofiler/RocprofilerSdkLibrary.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/RocprofilerLibrary.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/Error.h>

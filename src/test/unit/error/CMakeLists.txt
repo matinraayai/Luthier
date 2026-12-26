@@ -4,7 +4,6 @@ add_llvm_executable(ErrorTest
         ErrorTest.cpp
         ${CMAKE_SOURCE_DIR}/src/lib/LLVM/LLVMError.cpp
         ${CMAKE_SOURCE_DIR}/src/lib/HSA/HsaError.cpp
-        ${CMAKE_SOURCE_DIR}/src/lib/HIP/HipError.cpp
         ${CMAKE_SOURCE_DIR}/src/lib/Rocprofiler/RocprofilerError.cpp)
 
 target_compile_definitions(ErrorTest PRIVATE AMD_INTERNAL_BUILD ${LLVM_DEFINITIONS})

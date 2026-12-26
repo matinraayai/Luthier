@@ -8,7 +8,6 @@ add_library(LuthierTooling STATIC
         $<TARGET_OBJECTS:LuthierObject>
         $<TARGET_OBJECTS:LuthierRocprofilerSDK>
         $<TARGET_OBJECTS:LuthierHSA>
-        $<TARGET_OBJECTS:LuthierHIP>
         $<TARGET_OBJECTS:LuthierLLVM>
         $<TARGET_OBJECTS:LuthierIntrinsic>
         $<TARGET_OBJECTS:LuthierCommon>

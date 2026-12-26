@@ -27,14 +27,13 @@
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_PACKET_MONITOR_TRAIT_H
 #define LUTHIER_TOOLING_PACKET_MONITOR_TRAIT_H
-
 #include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/AqlPacket.h"
 #include "luthier/HSA/HsaError.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include <hsa/hsa_api_trace.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <memory>
@@ -43,19 +42,13 @@ namespace luthier {
 
 template <typename Derived> class PacketMonitorTrait {
 private:
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApiSnapshot;
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExtSnapshot;
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-      &LoaderApiSnapshot;
-
-  std::unique_ptr<rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>
-      HsaApiTableInterceptor;
+  hsa::ApiTableContainer<::CoreApiTable> CoreTable;
+  hsa::ApiTableContainer<::AmdExtTable> AmdExtTable;
+  const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader;
 
   inline static decltype(hsa_queue_create) *UnderlyingHsaQueueCreateFn{};
 
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
-  std::unique_ptr<rocprofiler::HsaApiTableWrapperInstaller<::AmdExtTable>>
-      HsaAmdExtApiTableInterceptor;
 
   inline static decltype(hsa_amd_queue_create) *UnderlyingHsaAmdQueueCreateFn{};
 #endif
@@ -70,26 +63,22 @@ private:
                       uint32_t GroupSegmentSize, hsa_queue_t *&Queue) const {
     /// Try to install an event handler on the newly-created queue.
     const hsa_status_t EventHandlerStatus =
-        AmdExtSnapshot.getTable()
-            .template callFunction<hsa_amd_queue_intercept_register>(
-                Queue, interceptQueuePacketHandler, Queue);
+        AmdExtTable.template callFunction<hsa_amd_queue_intercept_register>(
+            Queue, interceptQueuePacketHandler, Queue);
     /// If we failed to install an event handler, the queue was a normal
     /// queue; destroy it and recreate an intercept queue in its place.
     if (EventHandlerStatus == HSA_STATUS_ERROR_INVALID_QUEUE) {
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          CoreApiSnapshot.getTable().template callFunction<hsa_queue_destroy>(
-              Queue),
+          CoreTable.template callFunction<hsa_queue_destroy>(Queue),
           "Failed to destroy the application's queue"));
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExtSnapshot.getTable()
-              .template callFunction<hsa_amd_queue_intercept_create>(
-                  Agent, Size, Type, Callback, Data, PrivateSegmentSize,
-                  GroupSegmentSize, &Queue),
+          AmdExtTable.template callFunction<hsa_amd_queue_intercept_create>(
+              Agent, Size, Type, Callback, Data, PrivateSegmentSize,
+              GroupSegmentSize, &Queue),
           "Failed to create an intercept queue"));
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExtSnapshot.getTable()
-              .template callFunction<hsa_amd_queue_intercept_register>(
-                  Queue, interceptQueuePacketHandler, Queue),
+          AmdExtTable.template callFunction<hsa_amd_queue_intercept_register>(
+              Queue, interceptQueuePacketHandler, Queue),
           "Failed to assign a packet handler to the intercept queue"));
       return true;
     }
@@ -123,9 +112,10 @@ private:
   }
 
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
-  static hsa_status_t hsaAmdQueueCreateWrapper(hsa_agent_t Agent,
-                                               hsa_amd_queue_create_desc_t *Descs,
-                                               uint32_t NumDescs) {
+  static hsa_status_t
+  hsaAmdQueueCreateWrapper(hsa_agent_t Agent,
+                           hsa_amd_queue_create_desc_t *Descs,
+                           uint32_t NumDescs) {
     LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
         UnderlyingHsaAmdQueueCreateFn != nullptr,
         "The underlying hsa_amd_queue_create function for "
@@ -153,9 +143,9 @@ private:
         /// The descriptor has no group segment hint; UINT32_MAX is
         /// hsa_queue_create's value for not specifying one
         const bool WasRecreated = Trait.interceptQueue(
-            Agent, Desc.queue_size_bytes / sizeof(hsa::AqlPacket),
-            Compute.type, Desc.callback, Desc.callback_data,
-            Compute.private_segment_size, UINT32_MAX, Desc.queue);
+            Agent, Desc.queue_size_bytes / sizeof(hsa::AqlPacket), Compute.type,
+            Desc.callback, Desc.callback_data, Compute.private_segment_size,
+            UINT32_MAX, Desc.queue);
         if (!WasRecreated)
           continue;
         /// hsa_amd_queue_intercept_create doesn't take the descriptor's
@@ -163,14 +153,14 @@ private:
         /// The descriptor's memory placement flags cannot be re-applied
         if (Desc.priority != HSA_AMD_QUEUE_PRIORITY_NORMAL) {
           LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-              Trait.AmdExtSnapshot.getTable()
+              Trait.AmdExtTable
                   .template callFunction<hsa_amd_queue_set_priority>(
                       Desc.queue, Desc.priority),
               "Failed to set the priority of the intercept queue"));
         }
         if (Compute.cu_mask_count != 0) {
           LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-              Trait.AmdExtSnapshot.getTable()
+              Trait.AmdExtTable
                   .template callFunction<hsa_amd_queue_cu_set_mask>(
                       Desc.queue, Compute.cu_mask_count, Compute.cu_mask),
               "Failed to set the CU mask of the intercept queue"));
@@ -201,36 +191,36 @@ private:
       Writer(Packets, PacketCount);
   }
 
+  static constexpr auto HsaApiWrapperCB =
+      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
+          std::make_tuple(&::CoreApiTable::hsa_queue_create_fn,
+                          std::ref(UnderlyingHsaQueueCreateFn),
+                          hsaQueueCreateWrapper));
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
+  static constexpr auto AmdApiWrapperCB =
+      rocprofiler::HsaApiTableWrapperInstaller<::AmdExtTable>::createCallback(
+          std::make_tuple(&::AmdExtTable::hsa_amd_queue_create_fn,
+                          std::ref(UnderlyingHsaAmdQueueCreateFn),
+                          hsaAmdQueueCreateWrapper));
+#endif
+
 public:
   PacketMonitorTrait(
-      const DynamicLibrary &RocprofilerLib,
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+      hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &Loader,
       llvm::Error &Err)
-      : CoreApiSnapshot(CoreApi), AmdExtSnapshot(AmdExt),
-        LoaderApiSnapshot(Loader) {
+      : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {
     llvm::ErrorAsOutParameter EAO(Err);
-    HsaApiTableInterceptor = std::make_unique<
-        rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>(
-        RocprofilerLib, Err,
-        std::make_tuple(&::CoreApiTable::hsa_queue_create_fn,
-                        std::ref(UnderlyingHsaQueueCreateFn),
-                        hsaQueueCreateWrapper));
+    Err = static_cast<Derived *>(this)->registerCallback(HsaApiWrapperCB);
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
     if (Err)
       return;
-    HsaAmdExtApiTableInterceptor = std::make_unique<
-        rocprofiler::HsaApiTableWrapperInstaller<::AmdExtTable>>(
-        RocprofilerLib, Err,
-        std::make_tuple(&::AmdExtTable::hsa_amd_queue_create_fn,
-                        std::ref(UnderlyingHsaAmdQueueCreateFn),
-                        hsaAmdQueueCreateWrapper));
+    Err = static_cast<Derived *>(this)->registerCallback(AmdApiWrapperCB);
 #endif
   }
 
-  /// Wrappers are intentionally NOT uninstalled. See file header.
   ~PacketMonitorTrait() = default;
 
   PacketMonitorTrait(const PacketMonitorTrait &) = delete;

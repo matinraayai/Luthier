@@ -35,7 +35,6 @@ namespace luthier::rocprofiler {
 /// callback is only invoked when \c Derived is initialized to avoid any
 /// potential lifetime complications
 template <typename Derived, rocprofiler_intercept_table_t TableType>
-  requires std::is_base_of_v<Derived, Singleton<Derived>>
 class ApiTableRegistrationCallbackProvider {
 public:
   using CallbackType = std::function<void(
@@ -64,7 +63,8 @@ public:
     return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
             .callFunction<rocprofiler_at_intercept_table_registration>(
-                apiRegistrationCallback, TableType, &CB),
+                apiRegistrationCallback, TableType,
+                const_cast<void *>(reinterpret_cast<const void *>(&CB))),
         llvm::formatv("Failed to request a callback on {0} API table "
                       "initialization from "
                       "rocprofiler-sdk",
@@ -82,7 +82,6 @@ public:
 };
 
 template <typename Derived, rocprofiler_intercept_table_t TableType>
-  requires std::is_base_of_v<Derived, Singleton<Derived>>
 void ApiTableRegistrationCallbackProvider<Derived, TableType>::
     apiRegistrationCallback(rocprofiler_intercept_table_t Type,
                             uint64_t LibVersion, uint64_t LibInstance,
@@ -119,8 +118,8 @@ void ApiTableRegistrationCallbackProvider<Derived, TableType>::
       }
     }
 
-    *static_cast<CallbackType *>(Data)(TablesAsArrayRef, LibVersion,
-                                       LibInstance);
+    (*static_cast<CallbackType *>(Data))(TablesAsArrayRef, LibVersion,
+                                         LibInstance);
   });
 }
 

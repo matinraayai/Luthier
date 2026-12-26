@@ -54,8 +54,8 @@
 #include <luthier/Intrinsic/Intrinsics.h>
 #include <luthier/LLVM/CodeGenHelpers.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/ApiTableSnapshot.h>
-#include <luthier/Rocprofiler/RocprofilerSdkLibrary.h>
+#include <luthier/Rocprofiler/HsaApiTableSnapshot.h>
+#include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
 #include <luthier/ToolCodeGen/EntryPoint.h>
 #include <luthier/ToolCodeGen/FunctionAnnotations.h>
@@ -74,7 +74,7 @@
 #define DEBUG_TYPE "luthier-instr-counter-tool"
 
 struct InstrCountTool
-    : public luthier::Tool<InstrCountTool, llvm::MachineFunction> {
+    : public luthier::Tool<InstrCountTool> {
   using Tool::Tool;
 
   /// Device-accessible buffer to count instructions on the running
@@ -198,12 +198,6 @@ __attribute__((device, used)) void InstrCountTool::countInstructionsScalar() {
 LUTHIER_DEFINE_TOOL_OFFLOAD_PARSER_HANDLES(InstrCountTool)
 
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>
-    *CoreApiSnapshot{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable> *AmdExtSnapshot{
-    nullptr};
-static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-    *LoaderSnapshot{nullptr};
 
 //===----------------------------------------------------------------------===//
 // InstrCountTool::runInstrumentationPass
@@ -333,9 +327,6 @@ void InstrCountTool::onPackets(
 
     std::lock_guard<std::recursive_mutex> Lock(Mutex);
 
-    const auto Core = ::CoreApiSnapshot->getTable();
-    const auto AmdExt = ::AmdExtSnapshot->getTable();
-
     const bool ActiveRegion = NumKernelLaunched >= Opts.KernelBeginInterval &&
                               NumKernelLaunched < Opts.KernelEndInterval;
 
@@ -346,13 +337,13 @@ void InstrCountTool::onPackets(
     bool MustDestroySignalAfterLaunch = false;
     if (DispatchPacket->completion_signal.handle == 0) {
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
+          getAmdExtTable().callFunction<hsa_amd_signal_create>(
               0, 0, nullptr, 0, &DispatchPacket->completion_signal),
           "Failed to create a signal for the dispatch packet."));
       MustDestroySignalAfterLaunch = true;
     }
     const hsa_signal_value_t SignalValue =
-        Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
+        getCoreTable().callFunction<hsa_signal_load_scacquire>(
             DispatchPacket->completion_signal);
 
     // Kept alive across the dispatch — the launcher builds the extended
@@ -395,7 +386,7 @@ void InstrCountTool::onPackets(
     PacketWriter(DispatchPacket, 1);
 
     const hsa_signal_value_t CurrentSignal =
-        Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
+        getCoreTable().callFunction<hsa_signal_wait_relaxed>(
             DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
             SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
     if (CurrentSignal >= SignalValue)
@@ -405,7 +396,7 @@ void InstrCountTool::onPackets(
 
     if (MustDestroySignalAfterLaunch) {
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
+          getCoreTable().callFunction<hsa_signal_destroy>(
               DispatchPacket->completion_signal),
           "Failed to destroy the dispatch packet's completion signal."));
     }
@@ -420,7 +411,7 @@ void InstrCountTool::onPackets(
       const auto *KernelDesc = OriginalKD;
       hsa_amd_pointer_info_t CounterAgentInfo{};
       CounterAgentInfo.size = sizeof(CounterAgentInfo);
-      hsa_status_t PInfoStatus = AmdExt.callFunction<hsa_amd_pointer_info>(
+      hsa_status_t PInfoStatus = getAmdExtTable().callFunction<hsa_amd_pointer_info>(
           const_cast<void *>(reinterpret_cast<const void *>(KernelDesc)),
           &CounterAgentInfo,
           /*alloc=*/nullptr, /*num_agents_accessible=*/nullptr,
@@ -434,19 +425,19 @@ void InstrCountTool::onPackets(
           llvm::consumeError(SymOrErr.takeError());
         } else {
           auto AddrOrErr =
-              luthier::hsa::executableSymbolGetAddress(Core, *SymOrErr);
+              luthier::hsa::executableSymbolGetAddress(getCoreTable(), *SymOrErr);
           if (!AddrOrErr) {
             llvm::consumeError(AddrOrErr.takeError());
           } else {
             uint64_t CounterSnapshot = 0;
-            hsa_status_t RC = Core.callFunction<hsa_memory_copy>(
+            hsa_status_t RC = getCoreTable().callFunction<hsa_memory_copy>(
                 &CounterSnapshot, reinterpret_cast<void *>(*AddrOrErr),
                 sizeof(CounterSnapshot));
             if (RC == HSA_STATUS_SUCCESS) {
               TotalNumInstructions += CounterSnapshot;
               // Zero the device-side counter for the next dispatch.
               const uint64_t Zero = 0;
-              (void)Core.callFunction<hsa_memory_copy>(
+              (void)getCoreTable().callFunction<hsa_memory_copy>(
                   reinterpret_cast<void *>(*AddrOrErr), &Zero, sizeof(Zero));
             }
           }
@@ -474,12 +465,6 @@ static void atToolFini(void *) {
     });
     InstrCountTool::destroyInstance();
     llvm::llvm_shutdown();
-    delete LoaderSnapshot;
-    LoaderSnapshot = nullptr;
-    delete AmdExtSnapshot;
-    AmdExtSnapshot = nullptr;
-    delete CoreApiSnapshot;
-    CoreApiSnapshot = nullptr;
     delete RocprofilerLib;
     RocprofilerLib = nullptr;
     luthier::finalizeStreams();
@@ -520,21 +505,6 @@ static void atToolInit(void *) {
     RocprofilerLib =
         new luthier::DynamicLibrary(std::move(*RocprofilerLibOrErr));
 
-    CoreApiSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    AmdExtSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    LoaderSnapshot = new luthier::rocprofiler::HsaExtensionTableSnapshot<
-        HSA_EXTENSION_AMD_LOADER>(*RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-
     LLVMInitializeAMDGPUTarget();
     LLVMInitializeAMDGPUTargetInfo();
     LLVMInitializeAMDGPUTargetMC();
@@ -543,8 +513,7 @@ static void atToolInit(void *) {
     LLVMInitializeAMDGPUAsmPrinter();
     LLVMInitializeAMDGPUTargetMCA();
 
-    InstrCountTool::createInstance(*RocprofilerLib, *CoreApiSnapshot,
-                                   *AmdExtSnapshot, *LoaderSnapshot, Err);
+    InstrCountTool::createInstance(*RocprofilerLib, Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 

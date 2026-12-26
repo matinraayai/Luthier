@@ -35,8 +35,8 @@
 namespace luthier {
 
 LoadedCodeObjectCache::LoadedCodeObjectCache(
-    const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-    const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+    const hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+    const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
         &VenLoader)
     : CoreApiTableSnapshot(CoreApi), VenLoaderSnapshot(VenLoader) {
   /// Idempotent process-wide install of SIGSEGV/SIGBUS handlers, so that
@@ -79,7 +79,7 @@ LoadedCodeObjectCache::getOrCreateLoadedCodeObjectEntry(
   if (LCOEntry == LCOCache.end()) {
     llvm::ArrayRef<uint8_t> LCOStorageMemory;
     LUTHIER_RETURN_ON_ERROR(
-        hsa::loadedCodeObjectGetStorageMemory(VenLoaderSnapshot.getTable(), LCO)
+        hsa::loadedCodeObjectGetStorageMemory(VenLoaderSnapshot, LCO)
             .moveInto(LCOStorageMemory));
 
     /// The host application may have unmapped or freed the buffer that backs

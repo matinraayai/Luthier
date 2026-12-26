@@ -69,8 +69,8 @@
 #include "luthier/Tooling/DevicePrintf.h"
 #include "luthier/Tooling/HiddenArgBuffers.h"
 #include "luthier/Tooling/HostcallHandler.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include "luthier/ToolCodeGen/Metadata.h"
 #include <cstdint>
 #include <hsa/hsa.h>
@@ -107,9 +107,9 @@ class ExtendedKernargBuffer;
 class InstrumentedKernelLoaderAndLauncher {
 public:
   InstrumentedKernelLoaderAndLauncher(
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+      hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &Loader);
 
   ~InstrumentedKernelLoaderAndLauncher();
@@ -311,31 +311,10 @@ public:
   /// \c hsa_executable_destroy interceptor.
   llvm::Error invalidateOriginalExec(hsa_executable_t Exec);
 
-  /// Accessors for the HSA API-table snapshots. These expose the underlying,
-  /// pre-interception function pointers so sibling traits (e.g. the
-  /// instrumentation pipeline) can drive HSA from inside a \c withInstance()
-  /// callback. (The tool-code loader is HSA-free and no longer holds these;
-  /// the launcher is now the canonical owner.)
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &
-  getCoreApiTableSnapshot() const {
-    return CoreApi;
-  }
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &
-  getAmdExtTableSnapshot() const {
-    return AmdExt;
-  }
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER> &
-  getLoaderTableSnapshot() const {
-    return Loader;
-  }
-
 protected:
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi;
-  /// AMD extension table — needed for \c hsa_amd_pointer_info and the
-  /// managed-variable allocation paths (memory pools / SVM).
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt;
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-      &Loader;
+  hsa::ApiTableContainer<::CoreApiTable> CoreTable;
+  hsa::ApiTableContainer<::AmdExtTable> AmdExtTable;
+  const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader;
 
   /// Reader/writer lock: \c lookupGlobalVariable takes the reader lock;
   /// every cache mutation path takes the writer lock. \c overrideWithInstrumented
@@ -821,9 +800,6 @@ private:
   inline static decltype(hsa_executable_destroy)
       *UnderlyingHsaExecutableDestroyFn{};
 
-  std::unique_ptr<rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>
-      HsaWrapperInstaller;
-
   static hsa_status_t hsaExecutableDestroyWrapper(hsa_executable_t Exec) {
     LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
         UnderlyingHsaExecutableDestroyFn != nullptr,
@@ -840,22 +816,21 @@ private:
     return UnderlyingHsaExecutableDestroyFn(Exec);
   }
 
+  constexpr static auto HsaWrapperInstaller =
+      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
+          std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
+                          std::ref(UnderlyingHsaExecutableDestroyFn),
+                          hsaExecutableDestroyWrapper));
+
 public:
   InstrumentedKernelLoaderAndLauncherTrait(
-      const DynamicLibrary &RocprofilerLib,
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-          &Loader,
+    hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+    hsa::ApiTableContainer<::AmdExtTable> AmdExt,
+    hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader,
       llvm::Error &Err)
       : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {
     llvm::ErrorAsOutParameter EAO(Err);
-    HsaWrapperInstaller = std::make_unique<
-        rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>(
-        RocprofilerLib, Err,
-        std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
-                        std::ref(UnderlyingHsaExecutableDestroyFn),
-                        hsaExecutableDestroyWrapper));
+    Err = static_cast<Derived *>(this)->registerCallback(HsaWrapperInstaller);
   }
 
   ~InstrumentedKernelLoaderAndLauncherTrait() = default;

@@ -69,7 +69,7 @@ HsaMemoryAllocationAccessor::getAllocationDescriptor(
     hsa_amd_pointer_info_t PointerInfo{.size = sizeof(hsa_amd_pointer_info_t)};
 
     LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-        AmdExtTable.getTable().callFunction<hsa_amd_pointer_info>(
+        AmdExtTable.callFunction<hsa_amd_pointer_info>(
             reinterpret_cast<void *>(DeviceAddr), &PointerInfo, nullptr,
             nullptr, nullptr),
         llvm::formatv("Failed to get HSA allocation info for address {0:x}.",
@@ -90,7 +90,7 @@ HsaMemoryAllocationAccessor::getAllocationDescriptor(
         std::vector<std::byte> HostMemory(PointerInfo.sizeInBytes);
 
         LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-            CoreTable.getTable().callFunction<hsa_memory_copy>(
+            CoreTable.callFunction<hsa_memory_copy>(
                 HostMemory.data(), PointerInfo.agentBaseAddress,
                 PointerInfo.sizeInBytes),
             llvm::formatv(
