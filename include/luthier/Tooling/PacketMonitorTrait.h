@@ -32,7 +32,7 @@
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/AqlPacket.h"
 #include "luthier/HSA/HsaError.h"
-#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include <hsa/hsa_api_trace.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <memory>

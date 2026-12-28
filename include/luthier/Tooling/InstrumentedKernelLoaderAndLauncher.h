@@ -66,7 +66,7 @@
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/Agent.h"
 #include "luthier/HSA/ExecutableSymbol.h"
-#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include "luthier/ToolCodeGen/Metadata.h"
 #include "luthier/Tooling/DevicePrintf.h"
 #include "luthier/Tooling/HiddenArgBuffers.h"
@@ -819,7 +819,7 @@ public:
   InstrumentedKernelLoaderAndLauncherTrait(
     hsa::ApiTableContainer<::CoreApiTable> CoreApi,
     hsa::ApiTableContainer<::AmdExtTable> AmdExt,
-    hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader,
+    const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader,
       llvm::Error &Err)
       : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {
     llvm::ErrorAsOutParameter EAO(Err);

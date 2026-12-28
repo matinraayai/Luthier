@@ -22,7 +22,8 @@
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
 #include "luthier/PassPlugin/LuthierPassPlugin.h"
-#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorRegistry.h"
 #include "luthier/ToolCodeGen/ToolDeviceCodeOffloadParser.h"
 #include "luthier/Tooling/InstrumentationPipelineTrait.h"
@@ -72,52 +73,56 @@ namespace luthier {
 /// \c forceTriggerApiTableCallback method to force initialize the snapshot
 /// tables before using them if needed.
 template <typename Derived>
-class Tool : public Singleton<Derived>,
-             public rocprofiler::ApiTableRegistrationCallbackProvider<Derived>,
-             public LoadedCodeObjectCacheTrait<Derived>,
+class Tool
+    : public Singleton<Derived>,
+      /// The snapshot traits must come before any trait that installs
+      /// wrappers, so that their callbacks are registered with
+      /// rocprofiler-sdk (and therefore invoked) before the wrappers are
+      /// installed into the live HSA API table
+      public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::CoreApiTable>,
+      public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::AmdExtTable>,
+      public rocprofiler::HsaExtensionTableSnapshotTrait<
+          Derived, HSA_EXTENSION_AMD_LOADER>,
+      public rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>,
+      public LoadedCodeObjectCacheTrait<Derived>,
              public ToolDeviceCodeOffloadParserTrait<Derived>,
              public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
              public InstrumentationPipelineTrait<Derived>,
              public PacketMonitorTrait<Derived> {
-  /// API table snapshots
-  ::CoreApiTable CoreTable;
-  ::AmdExtTable AmdExtTable;
-  hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType Loader;
+  using CoreSnapshotTrait =
+      rocprofiler::HsaApiTableSnapshotTrait<Derived, ::CoreApiTable>;
+  using AmdExtSnapshotTrait =
+      rocprofiler::HsaApiTableSnapshotTrait<Derived, ::AmdExtTable>;
+  using LoaderSnapshotTrait =
+      rocprofiler::HsaExtensionTableSnapshotTrait<Derived,
+                                                  HSA_EXTENSION_AMD_LOADER>;
 
 public:
   hsa::ApiTableContainer<::CoreApiTable> getCoreTable() {
-    return hsa::ApiTableContainer(CoreTable);
+    return CoreSnapshotTrait::getSnapshot();
   }
 
   hsa::ApiTableContainer<::AmdExtTable> getAmdExtTable() {
-    return hsa::ApiTableContainer(AmdExtTable);
+    return AmdExtSnapshotTrait::getSnapshot();
   }
 
   Tool(typename Singleton<Derived>::CreationKey,
        const DynamicLibrary &RocprofilerLib, llvm::Error &Err)
-      : Singleton<Derived>(),
-        rocprofiler::ApiTableRegistrationCallbackProvider<Derived>(
-            RocprofilerLib),
-        LoadedCodeObjectCacheTrait<Derived>(getCoreTable(), Loader, Err),
+      : Singleton<Derived>(), CoreSnapshotTrait(RocprofilerLib, Err),
+        AmdExtSnapshotTrait(RocprofilerLib, Err),
+        LoaderSnapshotTrait(RocprofilerLib, Err),
+        rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>(RocprofilerLib),
+        LoadedCodeObjectCacheTrait<Derived>(
+            getCoreTable(), LoaderSnapshotTrait::getSnapshot(), Err),
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
-            getCoreTable(), getAmdExtTable(), Loader, Err),
-        InstrumentationPipelineTrait<Derived>(getCoreTable(), getAmdExtTable(),
-                                              Loader),
-        PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(), Loader,
-                                    Err) {
-    llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)->registerHsaApiTableSnapshot(CoreTable);
-    if (Err)
-      return;
-    Err =
-        static_cast<Derived *>(this)->registerHsaApiTableSnapshot(AmdExtTable);
-    if (Err)
-      return;
-    Err = static_cast<Derived *>(this)
-              ->template registerHsaExtensionTableSnapshot<
-                  HSA_EXTENSION_AMD_LOADER>(Loader);
-  }
+            getCoreTable(), getAmdExtTable(),
+            LoaderSnapshotTrait::getSnapshot(), Err),
+        InstrumentationPipelineTrait<Derived>(
+            getCoreTable(), getAmdExtTable(),
+            LoaderSnapshotTrait::getSnapshot()),
+        PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(),
+                                    LoaderSnapshotTrait::getSnapshot(), Err) {}
 
   /// Convenience overload that takes a HIP host-shadow handle (the
   /// pointer used by HIP to reference a \c __device__ function from the

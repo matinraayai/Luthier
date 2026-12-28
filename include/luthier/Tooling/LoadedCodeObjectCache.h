@@ -23,7 +23,7 @@
 #include "luthier/HSA/ApiTable.h"
 #include "luthier/HSA/hsa.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
-#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/CrashRecoveryContext.h>
