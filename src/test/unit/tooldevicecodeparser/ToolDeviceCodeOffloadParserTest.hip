@@ -95,7 +95,9 @@ EmbeddedBitcodeLoaderTestTool::testDeviceFunc() {
 llvm::Error EmbeddedBitcodeLoaderTestTool::loadAndVerify(
     const llvm::Triple &T, llvm::StringRef CPU,
     const llvm::SubtargetFeatures &Features, llvm::LLVMContext &Ctx) {
-  auto ModOrErr = parseModule(T, CPU, Features, Ctx);
+  auto ModOrErr =
+      parseModule(T, CPU, Features, llvm::AMDGPU::TargetIDSetting::Any,
+                  llvm::AMDGPU::TargetIDSetting::Any, Ctx);
   if (!ModOrErr)
     return ModOrErr.takeError();
   std::unique_ptr<llvm::Module> M = std::move(*ModOrErr);
