@@ -53,20 +53,19 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
   validateHsaApiTableRegistrationArgs(rocprofiler_intercept_table_t Type,
                                       void **Tables, uint64_t NumTables);
 
-  /// Installs a wrapper for an entry inside the \p Table
+  /// Installs a wrapper for an entry inside the \p Table if it is found
+  /// inside the \p Table
   /// \tparam FuncEntry pointer-to-member accessor selecting the function entry
   /// inside \p Table to wrap
   /// \tparam UnderlyingStoreLocation pointer to where the original function
   /// entry will be saved before it is overwritten
   /// \tparam WrapperFunc the wrapper function pointer to install in place of
   /// the original entry
-  /// \param Table the root \c ::HsaApiTable; the sub-table containing
-  /// \p FuncEntry is determined from <tt>hsa::ApiInfo<FuncEntry>::ApiTable</tt>
+  /// \param Table the root \c ::HsaApiTable
   /// \note \p FuncEntry must have an \c hsa::ApiInfo specialization
-  /// \note Does nothing if \p Table doesn't contain the sub-table, the
-  /// sub-table pointer is null, or the sub-table doesn't contain \p FuncEntry
   template <auto FuncEntry, auto *UnderlyingStoreLocation, auto WrapperFunc>
   static void installWrapperEntry(::HsaApiTable &Table) {
+    /// Determine the HSA subtable type the \c FuncEntry belongs to
     using HsaApiTableType = hsa::ApiInfo<FuncEntry>::ApiTable;
 
     /// Do nothing if the HSA API Table doesn't have the \c HsaApiTableType
@@ -74,9 +73,9 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
     if (!hsa::apiTableHasEntry<HsaApiTableType>(Table))
       return;
 
-    /// The entry being within the table's size does not guarantee
-    /// the runtime populated the sub-table pointer; an optional
-    /// extension the runtime doesn't provide leaves it null.
+    /// The entry being within the table's size does not guarantee the runtime
+    /// populated the sub-table pointer; an optional extension the runtime
+    /// doesn't provide leaves it null.
     constexpr auto RootAccessor =
         hsa::ApiTableInfo<HsaApiTableType>::PointerToMemberRootAccessor;
     HsaApiTableType *SubTable = Table.*RootAccessor;
@@ -90,7 +89,7 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
   }
 
   /// \c noexcept API table registration callback used by rocprofiler-sdk to
-  /// install the wrappers specified by the \c HsaFunctionWrapperSpecs
+  /// install the wrappers
   template <typename... HsaFunctionWrapperSpecs>
   static void hsaFunctionWrapperRegistrationCallback(
       rocprofiler_intercept_table_t Type, uint64_t LibVersion,
@@ -100,7 +99,7 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
 public:
   /// Requests rocprofiler-sdk to install the wrappers specified by the
   /// \c HsaFunctionWrapperSpec list \c WrapperSpecs every time the HSA API
-  /// table is registered and \c Derived is initialized
+  /// table is registered
   /// \note Must only be called during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
   /// used for registering the callback with rocprofiler-sdk
