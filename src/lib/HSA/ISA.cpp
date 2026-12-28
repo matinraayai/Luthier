@@ -22,29 +22,9 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/TargetParser/AMDGPUTargetParser.h>
 
 namespace luthier::hsa {
-
-llvm::Expected<hsa_isa_t>
-isaFromLLVM(const ApiTableContainer<::CoreApiTable> &CoreApi,
-            const llvm::Triple &TT, llvm::StringRef GPUName,
-            const llvm::SubtargetFeatures &Features) {
-  std::string ISAName = (TT.getTriple() + llvm::Twine("--") + GPUName).str();
-  auto FeatureStrings = Features.getFeatures();
-  if (!FeatureStrings.empty()) {
-    ISAName += ":";
-    for (const auto &Feature : FeatureStrings) {
-      /// LLVM stores features as \c "<sign><name>"; HSA's grammar wants
-      /// \c "<name><sign>" (e.g. \c "xnack+"). The caller is responsible
-      /// for keeping the feature set restricted to qualifiers HSA
-      /// understands (\c xnack, \c sramecc); anything else here will
-      /// reach \c hsa_isa_from_name and fail there.
-      ISAName += Feature.substr(1);
-      ISAName += Feature.front();
-    }
-  }
-  return isaFromName(CoreApi, ISAName);
-}
 
 llvm::Expected<std::string>
 isaGetName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA) {
@@ -156,10 +136,19 @@ isaGetTargetTriple(const ApiTableContainer<::CoreApiTable> &CoreApi,
   LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
   llvm::SmallVector<llvm::StringRef> IsaNameComponents;
   LUTHIER_RETURN_ON_ERROR(parseIsaName(*IsaNameOrErr, IsaNameComponents));
-  return llvm::Triple(llvm::Twine(IsaNameComponents[0]) + "-" +
-                      llvm::Twine(IsaNameComponents[1]) + "-" +
-                      llvm::Twine(IsaNameComponents[2]) + "-" +
-                      llvm::Twine(IsaNameComponents[3]));
+  llvm::Triple TT(llvm::Twine(IsaNameComponents[0]) + "-" +
+                  llvm::Twine(IsaNameComponents[1]) + "-" +
+                  llvm::Twine(IsaNameComponents[2]) + "-" +
+                  llvm::Twine(IsaNameComponents[3]));
+  /// For amdgcn ISA, correctly populate the subarch as required by newer
+  /// LLVM versions
+  if (TT.isAMDGCN() && TT.getSubArch() == llvm::Triple::NoSubArch) {
+    llvm::Triple::SubArchType SubArch =
+        llvm::AMDGPU::getSubArchFromGPUName(IsaNameComponents[4]);
+    if (SubArch != llvm::Triple::NoSubArch)
+      TT.setArch(llvm::Triple::amdgpu, SubArch);
+  }
+  return TT;
 }
 
 llvm::Expected<llvm::SubtargetFeatures>

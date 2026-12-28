@@ -50,20 +50,6 @@ isaFromName(const ApiTableContainer<::CoreApiTable> &CoreApi,
   return Isa;
 }
 
-/// Queries the \c ISA handle associated with the given <tt>TT</tt>,
-/// <tt>GPUName</tt>, and <tt>Features</tt> from LLVM. The features are
-/// emitted in HSA's grammar (\c <name><sign>, no leading \c '+'/<tt>'-'</tt>),
-/// e.g. \c amdgcn-amd-amdhsa--gfx942:xnack+:sramecc-. HSA's ISA name
-/// grammar only recognizes \c xnack and \c sramecc qualifiers, so callers
-/// must ensure \p Features contains nothing else (in particular, no
-/// \c wavefrontsize64 or \c cumode markers) — \c isaFromLLVM passes the
-/// whole feature list through to HSA verbatim.
-/// \returns Expects \c hsa_isa_t handle of the queried ISA
-llvm::Expected<hsa_isa_t>
-isaFromLLVM(const ApiTableContainer<::CoreApiTable> &CoreApi,
-            const llvm::Triple &TT, llvm::StringRef GPUName,
-            const llvm::SubtargetFeatures &Features);
-
 /// \returns Expects the full name of the ISA
 llvm::Expected<std::string>
 isaGetName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA);
