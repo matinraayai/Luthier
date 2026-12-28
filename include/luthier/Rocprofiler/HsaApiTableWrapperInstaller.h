@@ -22,7 +22,6 @@
 #define LUTHIER_ROCPROFILER_HSA_API_TABLE_WRAPPER_INSTALLER_H
 #include "luthier/Common/DynamicLibrary.h"
 #include "luthier/Common/ErrorCheck.h"
-#include "luthier/Common/Singleton.h"
 #include "luthier/HSA/ApiTable.h"
 #include "luthier/HSA/HsaError.h"
 #include "luthier/Rocprofiler/RocprofilerError.h"
@@ -158,18 +157,16 @@ void HsaApiTableWrapperInstallerTrait<Derived>::
                                            uint64_t, uint64_t, void **Tables,
                                            uint64_t NumTables,
                                            void *) noexcept {
-  (void)Singleton<Derived>::withInstance([&](Derived &) {
-    LUTHIER_REPORT_FATAL_ON_ERROR(
-        validateHsaApiTableRegistrationArgs(Type, Tables, NumTables));
+  LUTHIER_REPORT_FATAL_ON_ERROR(
+      validateHsaApiTableRegistrationArgs(Type, Tables, NumTables));
 
-    auto &Table = *reinterpret_cast<::HsaApiTable **>(Tables)[0];
+  auto &Table = *reinterpret_cast<::HsaApiTable **>(Tables)[0];
 
-    (installWrapperEntry<hsa::ApiInfo<HsaFunctionWrapperSpecs::HsaFunc>::
-                             ApiTablePointerToMember,
-                         HsaFunctionWrapperSpecs::Underlying,
-                         HsaFunctionWrapperSpecs::Wrapper>(Table),
-     ...);
-  });
+  (installWrapperEntry<
+       hsa::ApiInfo<HsaFunctionWrapperSpecs::HsaFunc>::ApiTablePointerToMember,
+       HsaFunctionWrapperSpecs::Underlying, HsaFunctionWrapperSpecs::Wrapper>(
+       Table),
+   ...);
 }
 
 } // namespace luthier::rocprofiler

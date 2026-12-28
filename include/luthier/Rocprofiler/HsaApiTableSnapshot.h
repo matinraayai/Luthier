@@ -260,7 +260,6 @@ void HsaExtensionTableSnapshotTrait<Derived, ExtensionType,
                                       uint64_t, uint64_t LibInstance,
                                       void **Tables, uint64_t NumTables,
                                       void *) noexcept {
-  (void)Singleton<Derived>::withInstance([&](Derived &) {
     /// Capture only the first registration
     if (LibInstance > 0)
       return;
@@ -296,7 +295,6 @@ void HsaExtensionTableSnapshotTrait<Derived, ExtensionType,
             ExtensionType, hsa::ExtensionApiTableInfo<ExtensionType>::MajorVer,
             sizeof(Snapshot), &Snapshot),
         "Failed to get the extension table"));
-  });
 }
 
 } // namespace luthier::rocprofiler
