@@ -15,8 +15,8 @@
 //===----------------------------------------------------------------------===//
 /// \file
 /// Defines \c Singleton CRTP traits that capture a snapshot of an HSA API
-/// table (or of an HSA extension table) when HSA registers its API table with
-/// rocprofiler-sdk.
+/// table (or of an HSA extension table) into an inline static storage when
+/// HSA registers its API table with rocprofiler-sdk.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_ROCPROFILER_HSA_API_TABLE_SNAPSHOT_H
 #define LUTHIER_ROCPROFILER_HSA_API_TABLE_SNAPSHOT_H
@@ -33,10 +33,9 @@ namespace luthier::rocprofiler {
 /// \brief a \c Singleton CRTP trait, which captures a snapshot of the
 /// \c HsaApiTableType sub-table of the HSA API table into inline static
 /// storage the first time HSA registers its API table with rocprofiler-sdk
-/// \details The snapshot is only captured when \c Derived is initialized to
-/// avoid any potential lifetime complications. As the storage is static, the
-/// snapshot can be referenced (but not used) before it is captured
 /// \tparam HsaApiTableType the sub-table of the \c ::HsaApiTable to capture
+/// \note In case rocprofiler registers the HSA API tables more than once, only
+/// the first registration is captured
 template <typename Derived, typename HsaApiTableType>
 class HsaApiTableSnapshotTrait {
 
@@ -48,10 +47,7 @@ class HsaApiTableSnapshotTrait {
                                       void **Tables, uint64_t NumTables);
 
   /// \c noexcept API table registration callback used by rocprofiler-sdk to
-  /// capture a snapshot of the \c HsaApiTableType sub-table of the registered
-  /// \c ::HsaApiTable into \c Snapshot
-  /// \note Only the first registration (i.e. \p LibInstance of zero) is
-  /// captured
+  /// capture the snapshot
   static void hsaApiTableSnapshotCallback(rocprofiler_intercept_table_t Type,
                                           uint64_t LibVersion,
                                           uint64_t LibInstance, void **Tables,
@@ -59,13 +55,13 @@ class HsaApiTableSnapshotTrait {
                                           void *Data) noexcept;
 
 public:
-  /// \return an \c hsa::ApiTableContainer wrapping the captured snapshot
+  /// \return \c hsa::ApiTableContainer wrapping the captured snapshot
   static hsa::ApiTableContainer<HsaApiTableType> getSnapshot() {
     return hsa::ApiTableContainer<HsaApiTableType>(Snapshot);
   }
 
   /// Requests rocprofiler-sdk to capture the snapshot once the HSA API table
-  /// is registered and \c Derived is initialized
+  /// is registered
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
   /// used for registering the callback with rocprofiler-sdk
@@ -142,9 +138,9 @@ void HsaApiTableSnapshotTrait<Derived, HsaApiTableType>::
           llvm::formatv("Captured HSA table doesn't support extension {0}",
                         hsa::ApiTableInfo<HsaApiTableType>::Name)));
     }
-    /// The entry being within the table's size does not guarantee
-    /// the runtime populated the sub-table pointer; an optional
-    /// extension the runtime doesn't provide leaves it null.
+    /// The entry being within the table's size does not guarantee the runtime
+    /// populated the sub-table pointer; an optional extension the runtime
+    /// doesn't provide leaves it null.
     if ((Table.*RootAccessor) == nullptr) {
       LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_MAKE_HSA_ERROR(
           llvm::formatv("Captured HSA table's {0} extension pointer is null",
@@ -152,8 +148,8 @@ void HsaApiTableSnapshotTrait<Derived, HsaApiTableType>::
     }
     ::copyElement(&Snapshot.version, &((Table.*RootAccessor)->version));
 
-    /// Check if the API table copy has been correctly performed by
-    /// the copy routine
+    /// Check if the API table copy has been correctly performed by the copy
+    /// routine
     const ApiTableVersion &DestApiTableVersion = Snapshot.version;
     if (DestApiTableVersion.major_id == 0 ||
         DestApiTableVersion.minor_id == 0) {
@@ -167,15 +163,14 @@ void HsaApiTableSnapshotTrait<Derived, HsaApiTableType>::
 /// \brief a \c Singleton CRTP trait, which requests a snapshot of the
 /// \c ExtensionType extension table from HSA into inline static storage the
 /// first time HSA registers its API table with rocprofiler-sdk
-/// \details The snapshot is only captured when \c Derived is initialized to
-/// avoid any potential lifetime complications. As the storage is static, the
-/// snapshot can be referenced (but not used) before it is captured
 /// \tparam ExtensionType enum for the type of extension to be requested from
 /// HSA
 /// \tparam ExtensionApiTableType type of the table corresponding to that
 /// extension; By default, \c hsa::ExtensionApiTableInfo is used to query the
 /// latest version of the extension available from the HSA library the tool
 /// was compiled against
+/// \note In case rocprofiler registers the HSA API tables more than once, only
+/// the first registration is captured
 template <typename Derived, hsa_extension_t ExtensionType,
           typename ExtensionApiTableType =
               hsa::ExtensionApiTableInfo<ExtensionType>::TableType>
@@ -189,10 +184,7 @@ class HsaExtensionTableSnapshotTrait {
                                       void **Tables, uint64_t NumTables);
 
   /// \c noexcept API table registration callback used by rocprofiler-sdk to
-  /// request a snapshot of the \c ExtensionType extension table from HSA into
-  /// \c Snapshot
-  /// \note Only the first registration (i.e. \p LibInstance of zero) is
-  /// captured
+  /// request the snapshot
   static void hsaExtensionTableSnapshotCallback(
       rocprofiler_intercept_table_t Type, uint64_t LibVersion,
       uint64_t LibInstance, void **Tables, uint64_t NumTables,
@@ -203,7 +195,7 @@ public:
   static const ExtensionApiTableType &getSnapshot() { return Snapshot; }
 
   /// Requests rocprofiler-sdk to request the snapshot from HSA once the HSA
-  /// API table is registered and \c Derived is initialized
+  /// API table is registered
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
   /// used for registering the callback with rocprofiler-sdk
