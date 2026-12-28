@@ -19,12 +19,11 @@
 #ifndef LUTHIER_TOOLING_TOOL_H
 #define LUTHIER_TOOLING_TOOL_H
 
+#include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
-#include "luthier/PassPlugin/LuthierPassPlugin.h"
 #include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
 #include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
-#include "luthier/ToolCodeGen/IntrinsicProcessorRegistry.h"
 #include "luthier/ToolCodeGen/ToolDeviceCodeOffloadParser.h"
 #include "luthier/Tooling/InstrumentationPipelineTrait.h"
 #include "luthier/Tooling/InstrumentedKernelLoaderAndLauncher.h"
@@ -40,10 +39,7 @@
 
 namespace luthier {
 
-/// \brief CRTP base for static HSA tools. Inherits the HIP fat-binary
-/// registration slots and per-agent HSA executable state from
-/// \c ToolDeviceCodeOffloadParser, and the per-process singleton identity
-/// from \c Singleton<Derived>; composes the per-subsystem traits.
+/// \brief CRTP base for static HSA tools.
 ///
 /// \c Singleton<Derived> is listed first so its subobject is constructed before
 /// any trait and destroyed after all of them. Teardown safety itself does not
@@ -106,27 +102,23 @@ public:
   /// \details The snapshot callbacks are registered before any wrapper
   /// installation callback, so that they are invoked by rocprofiler-sdk
   /// before the wrappers are installed into the live HSA API table
-  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \note Must only be invoked once during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
   /// used for registering callbacks with rocprofiler-sdk
   /// \return \c llvm::Error indicating whether the callbacks were registered
   /// successfully or not
   static llvm::Error
   registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
-    if (auto Err = CoreSnapshotTrait::requestSnapshot(RocprofilerLib))
-      return Err;
-    if (auto Err = AmdExtSnapshotTrait::requestSnapshot(RocprofilerLib))
-      return Err;
-    if (auto Err = LoaderSnapshotTrait::requestSnapshot(RocprofilerLib))
-      return Err;
-    if (auto Err = LoadedCodeObjectCacheTrait<
-            Derived>::registerRocprofilerCallbacks(RocprofilerLib))
-      return Err;
-    if (auto Err = InstrumentedKernelLoaderAndLauncherTrait<
-            Derived>::registerRocprofilerCallbacks(RocprofilerLib))
-      return Err;
-    return PacketMonitorTrait<Derived>::registerRocprofilerCallbacks(
-        RocprofilerLib);
+    LUTHIER_RETURN_ON_ERROR(CoreSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(AmdExtSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(LoaderSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(LoadedCodeObjectCacheTrait<
+            Derived>::registerRocprofilerCallbacks(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(InstrumentedKernelLoaderAndLauncherTrait<
+            Derived>::registerRocprofilerCallbacks(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(PacketMonitorTrait<Derived>::registerRocprofilerCallbacks(
+        RocprofilerLib));
+    return llvm::Error::success();
   }
 
   Tool(typename Singleton<Derived>::CreationKey, llvm::Error &Err)
