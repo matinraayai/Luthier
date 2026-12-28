@@ -32,8 +32,7 @@
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/AqlPacket.h"
 #include "luthier/HSA/HsaError.h"
-#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
-#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
 #include <hsa/hsa_api_trace.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <memory>
@@ -191,19 +190,6 @@ private:
       Writer(Packets, PacketCount);
   }
 
-  static constexpr auto HsaApiWrapperCB =
-      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
-          std::make_tuple(&::CoreApiTable::hsa_queue_create_fn,
-                          std::ref(UnderlyingHsaQueueCreateFn),
-                          hsaQueueCreateWrapper));
-#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
-  static constexpr auto AmdApiWrapperCB =
-      rocprofiler::HsaApiTableWrapperInstaller<::AmdExtTable>::createCallback(
-          std::make_tuple(&::AmdExtTable::hsa_amd_queue_create_fn,
-                          std::ref(UnderlyingHsaAmdQueueCreateFn),
-                          hsaAmdQueueCreateWrapper));
-#endif
-
 public:
   PacketMonitorTrait(
       hsa::ApiTableContainer<::CoreApiTable> CoreTable,
@@ -213,12 +199,18 @@ public:
       llvm::Error &Err)
       : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {
     llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)->registerCallback(HsaApiWrapperCB);
+    Err = static_cast<Derived *>(this)
+              ->template registerWrapperInstallation<
+                  rocprofiler::HsaFunctionWrapperSpec<
+                      hsa_queue_create, &UnderlyingHsaQueueCreateFn,
+                      &hsaQueueCreateWrapper>
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
-    if (Err)
-      return;
-    Err = static_cast<Derived *>(this)->registerCallback(AmdApiWrapperCB);
+                  ,
+                  rocprofiler::HsaFunctionWrapperSpec<
+                      hsa_amd_queue_create, &UnderlyingHsaAmdQueueCreateFn,
+                      &hsaAmdQueueCreateWrapper>
 #endif
+                  >();
   }
 
   ~PacketMonitorTrait() = default;

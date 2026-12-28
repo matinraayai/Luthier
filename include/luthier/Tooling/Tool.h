@@ -22,7 +22,7 @@
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
 #include "luthier/PassPlugin/LuthierPassPlugin.h"
-#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
 #include "luthier/ToolCodeGen/IntrinsicProcessorRegistry.h"
 #include "luthier/ToolCodeGen/ToolDeviceCodeOffloadParser.h"
 #include "luthier/Tooling/InstrumentationPipelineTrait.h"
@@ -72,10 +72,8 @@ namespace luthier {
 /// \c forceTriggerApiTableCallback method to force initialize the snapshot
 /// tables before using them if needed.
 template <typename Derived>
-class Tool
-    : public Singleton<Derived>,
-             public rocprofiler::ApiTableRegistrationCallbackProvider<
-                 Derived, ROCPROFILER_HSA_TABLE>,
+class Tool : public Singleton<Derived>,
+             public rocprofiler::ApiTableRegistrationCallbackProvider<Derived>,
              public LoadedCodeObjectCacheTrait<Derived>,
              public ToolDeviceCodeOffloadParserTrait<Derived>,
              public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
@@ -85,20 +83,6 @@ class Tool
   ::CoreApiTable CoreTable;
   ::AmdExtTable AmdExtTable;
   hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType Loader;
-
-  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
-                     uint64_t LibVersion, uint64_t LibInstance)>
-      CoreApiTableCB =
-          rocprofiler::HsaApiTableSnapshot<::CoreApiTable>::create(CoreTable);
-
-  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
-                     uint64_t LibVersion, uint64_t LibInstance)>
-      AmdExtTableCB =
-          rocprofiler::HsaApiTableSnapshot<::AmdExtTable>::create(AmdExtTable);
-  std::function<void(llvm::ArrayRef<::HsaApiTable *> Tables,
-                     uint64_t LibVersion, uint64_t LibInstance)>
-      LoaderCB = rocprofiler::HsaExtensionTableSnapshot<
-          HSA_EXTENSION_AMD_LOADER>::create(Loader);
 
 public:
   hsa::ApiTableContainer<::CoreApiTable> getCoreTable() {
@@ -112,8 +96,8 @@ public:
   Tool(typename Singleton<Derived>::CreationKey,
        const DynamicLibrary &RocprofilerLib, llvm::Error &Err)
       : Singleton<Derived>(),
-        rocprofiler::ApiTableRegistrationCallbackProvider<
-            Derived, ROCPROFILER_HSA_TABLE>(RocprofilerLib),
+        rocprofiler::ApiTableRegistrationCallbackProvider<Derived>(
+            RocprofilerLib),
         LoadedCodeObjectCacheTrait<Derived>(getCoreTable(), Loader, Err),
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
@@ -123,13 +107,16 @@ public:
         PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(), Loader,
                                     Err) {
     llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)->registerCallback(CoreApiTableCB);
+    Err = static_cast<Derived *>(this)->registerHsaApiTableSnapshot(CoreTable);
     if (Err)
       return;
-    Err = static_cast<Derived *>(this)->registerCallback(AmdExtTableCB);
+    Err =
+        static_cast<Derived *>(this)->registerHsaApiTableSnapshot(AmdExtTable);
     if (Err)
       return;
-    Err = static_cast<Derived *>(this)->registerCallback(LoaderCB);
+    Err = static_cast<Derived *>(this)
+              ->template registerHsaExtensionTableSnapshot<
+                  HSA_EXTENSION_AMD_LOADER>(Loader);
   }
 
   /// Convenience overload that takes a HIP host-shadow handle (the

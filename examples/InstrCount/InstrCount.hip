@@ -54,7 +54,7 @@
 #include <luthier/Intrinsic/Intrinsics.h>
 #include <luthier/LLVM/CodeGenHelpers.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/HsaApiTableSnapshot.h>
+#include <luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h>
 #include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
 #include <luthier/ToolCodeGen/EntryPoint.h>

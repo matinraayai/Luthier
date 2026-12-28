@@ -23,7 +23,7 @@
 #include "luthier/HSA/ApiTable.h"
 #include "luthier/HSA/hsa.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
-#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/CrashRecoveryContext.h>
@@ -180,16 +180,6 @@ private:
     return UnderlyingHsaExecutableDestroyFn(Executable);
   }
 
-  constexpr static auto HsaWrapperInstallerCallback =
-      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
-          std::make_tuple(
-              &::CoreApiTable::hsa_executable_load_agent_code_object_fn,
-              std::ref(UnderlyingHsaExecutableLoadAgentCodeObjectFn),
-              hsaExecutableLoadAgentCodeObjectWrapper),
-          std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
-                          std::ref(UnderlyingHsaExecutableDestroyFn),
-                          hsaExecutableDestroyWrapper));
-
 public:
   LoadedCodeObjectCacheTrait(
       hsa::ApiTableContainer<::CoreApiTable> CoreApi,
@@ -199,8 +189,15 @@ public:
       : LoadedCodeObjectCache(std::move(CoreApi), VenLoader) {
     llvm::ErrorAsOutParameter EAO(Err);
 
-    Err = static_cast<Derived &>(*this).registerCallback(
-        HsaWrapperInstallerCallback);
+    Err = static_cast<Derived &>(*this)
+              .template registerWrapperInstallation<
+                  rocprofiler::HsaFunctionWrapperSpec<
+                      hsa_executable_load_agent_code_object,
+                      &UnderlyingHsaExecutableLoadAgentCodeObjectFn,
+                      &hsaExecutableLoadAgentCodeObjectWrapper>,
+                  rocprofiler::HsaFunctionWrapperSpec<
+                      hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
+                      &hsaExecutableDestroyWrapper>>();
   }
 
   ~LoadedCodeObjectCacheTrait() = default;

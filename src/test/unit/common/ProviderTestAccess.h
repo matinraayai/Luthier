@@ -31,7 +31,7 @@ namespace luthier::test {
 
 template <rocprofiler_intercept_table_t TableType>
 struct ProviderTestAccess
-    : luthier::rocprofiler::ApiTableRegistrationCallbackProvider<TableType> {
+    : luthier::rocprofiler::HsaApiTableRegistrationCallbackProvider<TableType> {
   using Bas-e =
       luthier::rocprofiler::ApiTableRegistrationCallbackProvider<TableType>;
 

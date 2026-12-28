@@ -66,12 +66,11 @@
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/Agent.h"
 #include "luthier/HSA/ExecutableSymbol.h"
+#include "luthier/Rocprofiler/ApiTableRegistrationCallbackProvider.h"
+#include "luthier/ToolCodeGen/Metadata.h"
 #include "luthier/Tooling/DevicePrintf.h"
 #include "luthier/Tooling/HiddenArgBuffers.h"
 #include "luthier/Tooling/HostcallHandler.h"
-#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
-#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
-#include "luthier/ToolCodeGen/Metadata.h"
 #include <cstdint>
 #include <hsa/hsa.h>
 #include <hsa/hsa_api_trace.h>
@@ -816,12 +815,6 @@ private:
     return UnderlyingHsaExecutableDestroyFn(Exec);
   }
 
-  constexpr static auto HsaWrapperInstaller =
-      rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>::createCallback(
-          std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
-                          std::ref(UnderlyingHsaExecutableDestroyFn),
-                          hsaExecutableDestroyWrapper));
-
 public:
   InstrumentedKernelLoaderAndLauncherTrait(
     hsa::ApiTableContainer<::CoreApiTable> CoreApi,
@@ -830,7 +823,11 @@ public:
       llvm::Error &Err)
       : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {
     llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)->registerCallback(HsaWrapperInstaller);
+    Err = static_cast<Derived *>(this)
+              ->template registerWrapperInstallation<
+                rocprofiler::HsaFunctionWrapperSpec<
+                    hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
+                    &hsaExecutableDestroyWrapper>>();
   }
 
   ~InstrumentedKernelLoaderAndLauncherTrait() = default;
