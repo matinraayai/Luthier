@@ -48,8 +48,8 @@
 #include <luthier/Intrinsic/Intrinsics.h>
 #include <luthier/LLVM/CodeGenHelpers.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/ApiTableSnapshot.h>
-#include <luthier/Rocprofiler/RocprofilerSdkLibrary.h>
+#include <luthier/Rocprofiler/HsaApiTableSnapshot.h>
+#include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
 #include <luthier/ToolCodeGen/EntryPoint.h>
 #include <luthier/ToolCodeGen/FunctionAnnotations.h>
@@ -67,7 +67,7 @@
 #define DEBUG_TYPE "luthier-opcode-hist-tool"
 
 struct OpcodeHistogramTool
-    : public luthier::Tool<OpcodeHistogramTool, llvm::MachineFunction> {
+    : public luthier::Tool<OpcodeHistogramTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],
@@ -164,12 +164,6 @@ OpcodeHistogramTool::countOpcodeHistogramScalar(int OpcodeNumber) {
 }
 
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>
-    *CoreApiSnapshot{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable> *AmdExtSnapshot{
-    nullptr};
-static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-    *LoaderSnapshot{nullptr};
 
 llvm::PreservedAnalyses
 OpcodeHistogramTool::run(luthier::Prototype &P,
@@ -232,8 +226,8 @@ void OpcodeHistogramTool::onPackets(
       continue;
     }
     std::lock_guard<std::recursive_mutex> Lock(Mutex);
-    const auto Core = ::CoreApiSnapshot->getTable();
-    const auto AmdExt = ::AmdExtSnapshot->getTable();
+    const auto Core = getCoreTable();
+    const auto AmdExt = getAmdExtTable();
 
     const bool ActiveRegion = NumKernelLaunched >= Opts.KernelBeginInterval &&
                               NumKernelLaunched < Opts.KernelEndInterval;
@@ -312,12 +306,6 @@ static void atToolFini(void *) {
     });
     OpcodeHistogramTool::destroyInstance();
     llvm::llvm_shutdown();
-    delete LoaderSnapshot;
-    LoaderSnapshot = nullptr;
-    delete AmdExtSnapshot;
-    AmdExtSnapshot = nullptr;
-    delete CoreApiSnapshot;
-    CoreApiSnapshot = nullptr;
     delete RocprofilerLib;
     RocprofilerLib = nullptr;
     luthier::finalizeStreams();
@@ -341,21 +329,6 @@ static void atToolInit(void *) {
     RocprofilerLib =
         new luthier::DynamicLibrary(std::move(*RocprofilerLibOrErr));
 
-    CoreApiSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    AmdExtSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    LoaderSnapshot = new luthier::rocprofiler::HsaExtensionTableSnapshot<
-        HSA_EXTENSION_AMD_LOADER>(*RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-
     LLVMInitializeAMDGPUTarget();
     LLVMInitializeAMDGPUTargetInfo();
     LLVMInitializeAMDGPUTargetMC();
@@ -364,8 +337,11 @@ static void atToolInit(void *) {
     LLVMInitializeAMDGPUAsmPrinter();
     LLVMInitializeAMDGPUTargetMCA();
 
-    OpcodeHistogramTool::createInstance(*RocprofilerLib, *CoreApiSnapshot,
-                                        *AmdExtSnapshot, *LoaderSnapshot, Err);
+    if (auto RegErr =
+            OpcodeHistogramTool::registerRocprofilerCallbacks(*RocprofilerLib))
+      llvm::report_fatal_error(std::move(RegErr));
+
+    OpcodeHistogramTool::createInstance(Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 
