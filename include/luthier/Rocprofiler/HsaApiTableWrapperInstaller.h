@@ -29,14 +29,14 @@
 
 namespace luthier::rocprofiler {
 
-/// \brief Specifies a single wrapper to install inside the HSA API table, with
-/// the wrapped entry specified by the HSA function itself (e.g. \c hsa_init)
-/// \tparam HsaFuncV the HSA function to wrap; must have an \c hsa::ApiInfo
-/// specialization
+/// \brief Specifies a single wrapper to install inside the HSA API table
+/// \tparam HsaFuncV the HSA function to wrap (e.g. \c hsa_init); must have
+/// an \c hsa::ApiInfo specialization
 /// \tparam StoreV pointer to the variable where the original function entry
-/// will be saved before it is overwritten
+/// will be saved before it is overwritten (i.e. the \b wrapped function or the
+/// \b underlying)
 /// \tparam WrapperV the wrapper function pointer to install in place of the
-/// original entry
+/// original entry (i.e., the \b wrapper function)
 template <auto HsaFuncV, auto *StoreV, auto WrapperV>
 struct HsaFunctionWrapperSpec {
   static constexpr auto HsaFunc = HsaFuncV;
