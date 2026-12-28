@@ -41,7 +41,7 @@
 #include "luthier/HSA/MemoryPool.h"
 #include "luthier/HSA/Queue.h"
 #include "luthier/Tooling/InstrumentedKernelLoaderAndLauncher.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
 #include "luthier/Rocprofiler/RocprofilerSdkLibrary.h"
 
 #include <gtest/gtest.h>

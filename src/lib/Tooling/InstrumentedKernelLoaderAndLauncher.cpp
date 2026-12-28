@@ -14,7 +14,6 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 #include "luthier/Tooling/InstrumentedKernelLoaderAndLauncher.h"
-
 #include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/HSA/Agent.h"
@@ -30,6 +29,7 @@
 #include "luthier/HSA/SVM.h"
 #include "luthier/HSA/Signal.h"
 #include "luthier/HSA/VMEM.h"
+#include "luthier/LLVM/streams.h"
 #include "luthier/Linker/Linker.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
 #include "luthier/Object/ObjectFileUtils.h"
@@ -139,11 +139,11 @@ llvm::Error writeKernargAt(llvm::MutableArrayRef<uint8_t> Buf, uint32_t Offset,
 //===----------------------------------------------------------------------===//
 
 InstrumentedKernelLoaderAndLauncher::InstrumentedKernelLoaderAndLauncher(
-    const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-    const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-    const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+    hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+    hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
+    const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
         &Loader)
-    : CoreApi(CoreApi), AmdExt(AmdExt), Loader(Loader) {
+    : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {
   LLVM_DEBUG(luthier::dbgs() << "[InstrumentedKernelLoaderAndLauncher] ctor\n");
 }
 
@@ -177,8 +177,6 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::eraseRecordLocked(
 llvm::Error InstrumentedKernelLoaderAndLauncher::eraseCodeObjectLocked(
     InstrumentedRecord &R) {
   llvm::Error E = llvm::Error::success();
-  const auto Core = CoreApi.getTable();
-  const auto AmdExtTbl = AmdExt.getTable();
 
   // Invoke the cached global-destructor kernel ("amdgcn.device.fini"), if
   // this record has one, while the executable is still alive.
@@ -198,13 +196,13 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::eraseCodeObjectLocked(
 
   // Executable first (releases its references into the reader's host
   // memory), then reader.
-  E = llvm::joinErrors(std::move(E), hsa::executableDestroy(Core, R.Exec));
+  E = llvm::joinErrors(std::move(E), hsa::executableDestroy(CoreTable, R.Exec));
   E = llvm::joinErrors(std::move(E),
-                       hsa::codeObjectReaderDestroy(R.Reader, Core));
+                       hsa::codeObjectReaderDestroy(R.Reader, CoreTable));
 
   // This record owns its managed-variable storage; free it here.
   for (const ManagedAlloc &Alloc : R.ManagedAllocs)
-    E = llvm::joinErrors(std::move(E), freeManagedStorage(AmdExtTbl, Alloc));
+    E = llvm::joinErrors(std::move(E), freeManagedStorage(AmdExtTable, Alloc));
 
   return E;
 }
@@ -224,20 +222,18 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::unloadAll() {
   // kernel's globals (bound in via defineGlobalsOfPriorCodeObjects at load
   // time). Destroying the parent first would leave those pointers dangling
   // when the device-function executable is destroyed.
-  const auto Core = CoreApi.getTable();
   for (auto &Rec : DeviceFuncRecords) {
     E = llvm::joinErrors(std::move(E),
-                         hsa::executableDestroy(Core, Rec.Exec));
+                         hsa::executableDestroy(CoreTable, Rec.Exec));
     E = llvm::joinErrors(std::move(E),
-                         hsa::codeObjectReaderDestroy(Rec.Reader, Core));
+                         hsa::codeObjectReaderDestroy(Rec.Reader, CoreTable));
   }
   DeviceFuncRecords.clear();
   // eraseRecordLocked calls ByOriginal.erase, which bumps DenseMap's epoch and
   // may rehome other buckets — no surviving iterator can bridge iterations.
   // Drain via begin() each pass; DenseMap::end() is recomputed on each cmp.
   while (!ByOriginal.empty())
-    E = llvm::joinErrors(std::move(E),
-                         eraseRecordLocked(ByOriginal.begin()));
+    E = llvm::joinErrors(std::move(E), eraseRecordLocked(ByOriginal.begin()));
   return E;
 }
 
@@ -336,9 +332,9 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
                     Packet.kernel_object, Preset)));
   const LoadedKernelInfo &K = *Rec.Kernel;
 
-  // Snapshot the app's kernarg pointer before overwriting Packet.kernarg_address
-  // below; it is what goes into the extended buffer's app-kernarg prefix slot
-  // when the instrumented kernel expects one.
+  // Snapshot the app's kernarg pointer before overwriting
+  // Packet.kernarg_address below; it is what goes into the extended buffer's
+  // app-kernarg prefix slot when the instrumented kernel expects one.
   const void *AppKernargPtr = Packet.kernarg_address;
 
   Packet.kernel_object = K.KDDeviceAddress;
@@ -385,8 +381,7 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
   if (!K.HasAppKernargPrefix)
     return ExtendedKernargBuffer{};
 
-  const auto Core = CoreApi.getTable();
-  auto KernargRegionOrErr = hsa::agentFindKernargRegion(Core, Rec.Agent);
+  auto KernargRegionOrErr = hsa::agentFindKernargRegion(CoreTable, Rec.Agent);
   LUTHIER_RETURN_ON_ERROR(KernargRegionOrErr.takeError());
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
       KernargRegionOrErr->has_value(),
@@ -395,7 +390,7 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
                     Rec.Agent.handle, KernargSize, Packet.kernel_object)));
 
   auto AllocOrErr =
-      hsa::memoryAllocate(Core, **KernargRegionOrErr, KernargSize);
+      hsa::memoryAllocate(CoreTable, **KernargRegionOrErr, KernargSize);
   LUTHIER_RETURN_ON_ERROR(AllocOrErr.takeError());
   void *ExtPtr = *AllocOrErr;
   std::memset(ExtPtr, 0, KernargSize);
@@ -418,7 +413,7 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
                                          KernargSize),
           K.HasAppKernargPrefix, AppKernargPtr, K.HiddenArgs, Packet, Queue,
           Buffers)) {
-    llvm::consumeError(hsa::memoryFree(Core, ExtPtr));
+    llvm::consumeError(hsa::memoryFree(CoreTable, ExtPtr));
     return std::move(Err);
   }
 
@@ -426,11 +421,11 @@ InstrumentedKernelLoaderAndLauncher::overrideWithInstrumented(
   return ExtendedKernargBuffer(this, ExtPtr);
 }
 
-llvm::Error InstrumentedKernelLoaderAndLauncher::releaseExtendedKernargBuffer(
-    void *Ptr) {
+llvm::Error
+InstrumentedKernelLoaderAndLauncher::releaseExtendedKernargBuffer(void *Ptr) {
   if (Ptr == nullptr)
     return llvm::Error::success();
-  return hsa::memoryFree(CoreApi.getTable(), Ptr);
+  return hsa::memoryFree(CoreTable, Ptr);
 }
 
 llvm::Error InstrumentedKernelLoaderAndLauncher::fillExtendedKernargBuffer(
@@ -461,8 +456,7 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::invalidateOriginalExec(
   llvm::Error E = llvm::Error::success();
 
   llvm::SmallVector<hsa_loaded_code_object_t, 2> LCOs;
-  if (auto Err =
-          hsa::executableGetLoadedCodeObjects(Loader.getTable(), Exec, LCOs))
+  if (auto Err = hsa::executableGetLoadedCodeObjects(Loader, Exec, LCOs))
     return llvm::joinErrors(std::move(E), std::move(Err));
 
   struct Range {
@@ -472,8 +466,7 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::invalidateOriginalExec(
   llvm::SmallVector<Range, 2> Ranges;
   Ranges.reserve(LCOs.size());
   for (hsa_loaded_code_object_t LCO : LCOs) {
-    auto LoadedMemOrErr =
-        hsa::loadedCodeObjectGetLoadedMemory(Loader.getTable(), LCO);
+    auto LoadedMemOrErr = hsa::loadedCodeObjectGetLoadedMemory(Loader, LCO);
     if (!LoadedMemOrErr) {
       E = llvm::joinErrors(std::move(E), LoadedMemOrErr.takeError());
       continue;
@@ -537,7 +530,7 @@ InstrumentedKernelLoaderAndLauncher::selectManagedVarPool(
 llvm::Expected<bool> InstrumentedKernelLoaderAndLauncher::getHmmSupported() {
   if (HmmSupportedCache)
     return *HmmSupportedCache;
-  auto SupportedOrErr = hsa::systemIsSvmSupported(CoreApi.getTable());
+  auto SupportedOrErr = hsa::systemIsSvmSupported(CoreTable);
   if (!SupportedOrErr)
     return SupportedOrErr.takeError();
   HmmSupportedCache = *SupportedOrErr;
@@ -611,8 +604,6 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::freeManagedStorage(
 
 llvm::Error InstrumentedKernelLoaderAndLauncher::loadManagedVarsForRecord(
     const llvm::object::ObjectFile &Obj, InstrumentedRecord &Rec) {
-  const auto Core = CoreApi.getTable();
-  const auto AmdExtTbl = AmdExt.getTable();
 
   // Walk the instrumented object's symbol table for managed-variable companions
   // (symbols named "<base>.managed"). Each one is allocated host-coherent
@@ -632,14 +623,16 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::loadManagedVarsForRecord(
       return llvm::Error::success();
     llvm::SmallVector<hsa_agent_t, 1> CpuAgents;
     LUTHIER_RETURN_ON_ERROR(
-        hsa::getAllAgentsWithDeviceType<HSA_DEVICE_TYPE_CPU>(Core, CpuAgents));
+        hsa::getAllAgentsWithDeviceType<HSA_DEVICE_TYPE_CPU>(CoreTable,
+                                                             CpuAgents));
     if (CpuAgents.empty())
       return LUTHIER_MAKE_HSA_ERROR(
           "No CPU agent available for managed-var allocation.");
-    auto PoolOrErr = selectManagedVarPool(AmdExtTbl, CpuAgents.front());
+    auto PoolOrErr = selectManagedVarPool(AmdExtTable, CpuAgents.front());
     LUTHIER_RETURN_ON_ERROR(PoolOrErr.takeError());
     Pool = *PoolOrErr;
-    auto GranuleOrErr = hsa::memoryPoolGetRuntimeAllocGranule(AmdExtTbl, Pool);
+    auto GranuleOrErr =
+        hsa::memoryPoolGetRuntimeAllocGranule(AmdExtTable, Pool);
     LUTHIER_RETURN_ON_ERROR(GranuleOrErr.takeError());
     Granule = *GranuleOrErr;
     PoolResolved = true;
@@ -696,7 +689,7 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::loadManagedVarsForRecord(
               "({2}); over-aligned managed vars are not modelled.",
               BaseName, Align, Granule));
       }
-      auto AllocOrErr = allocateManagedStorage(AmdExtTbl, Agents, Pool, Size,
+      auto AllocOrErr = allocateManagedStorage(AmdExtTable, Agents, Pool, Size,
                                                Align, HmmSupported);
       LUTHIER_RETURN_ON_ERROR(AllocOrErr.takeError());
       ManagedAlloc Alloc = *AllocOrErr;
@@ -713,10 +706,11 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::loadManagedVarsForRecord(
       // device code dereferences the record's own storage.
       auto SymIt = Rec.NameToVarSymbol.find(BaseName);
       if (SymIt != Rec.NameToVarSymbol.end()) {
-        auto AddrOrErr = hsa::executableSymbolGetAddress(Core, SymIt->second);
+        auto AddrOrErr =
+            hsa::executableSymbolGetAddress(CoreTable, SymIt->second);
         LUTHIER_RETURN_ON_ERROR(AddrOrErr.takeError());
         LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-            Core.callFunction<hsa_memory_copy>(
+            CoreTable.callFunction<hsa_memory_copy>(
                 reinterpret_cast<void *>(*AddrOrErr), &Owned.Ptr,
                 sizeof(void *)),
             llvm::formatv("hsa_memory_copy failed publishing managed-var "
@@ -736,7 +730,8 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::loadManagedVarsForRecord(
     // Roll back the allocations made before the failure; the record won't be
     // cached, so eraseRecordLocked will never see them.
     for (const ManagedAlloc &Alloc : Rec.ManagedAllocs)
-      E = llvm::joinErrors(std::move(E), freeManagedStorage(AmdExtTbl, Alloc));
+      E = llvm::joinErrors(std::move(E),
+                           freeManagedStorage(AmdExtTable, Alloc));
     Rec.ManagedAllocs.clear();
   }
   return E;
@@ -750,7 +745,6 @@ llvm::Error
 InstrumentedKernelLoaderAndLauncher::defineGlobalsOfPriorCodeObjects(
     llvm::ArrayRef<InstrumentedRecord> Prior, hsa_executable_t Exec,
     hsa_agent_t Agent) {
-  const auto Core = CoreApi.getTable();
   // Earliest definition of a name wins: a variable handed to one code object
   // this way is re-reported by its executable's symbol iteration, so it also
   // appears in the symbol tables of every code object loaded after it, and HSA
@@ -762,10 +756,11 @@ InstrumentedKernelLoaderAndLauncher::defineGlobalsOfPriorCodeObjects(
       if (!Defined.insert(Name).second)
         continue;
       auto AddrOrErr =
-          hsa::executableSymbolGetAddress(Core, NameAndSym.getValue());
+          hsa::executableSymbolGetAddress(CoreTable, NameAndSym.getValue());
       LUTHIER_RETURN_ON_ERROR(AddrOrErr.takeError());
       LUTHIER_RETURN_ON_ERROR(hsa::executableDefineExternalAgentGlobalVariable(
-          Core, Exec, Agent, Name, reinterpret_cast<const void *>(*AddrOrErr)));
+          CoreTable, Exec, Agent, Name,
+          reinterpret_cast<const void *>(*AddrOrErr)));
       LLVM_DEBUG(luthier::dbgs()
                  << "[InstrumentedKernelLoaderAndLauncher] bound '" << Name
                  << "' at " << llvm::format_hex(*AddrOrErr, 18)
@@ -783,7 +778,6 @@ llvm::Error
 InstrumentedKernelLoaderAndLauncher::defineGlobalsOfAllLoadedCodeObjects(
     hsa_executable_t Exec, hsa_agent_t Agent,
     llvm::ArrayRef<InstrumentedRecord> PreferredFirst) {
-  const auto Core = CoreApi.getTable();
   // Earliest definition of a name wins; HSA refuses to define one twice, and a
   // name bound in this way is re-reported by the executable's own symbol
   // iteration afterwards.
@@ -793,10 +787,11 @@ InstrumentedKernelLoaderAndLauncher::defineGlobalsOfAllLoadedCodeObjects(
                   hsa_executable_symbol_t Sym) -> llvm::Error {
     if (!Defined.insert(Name).second)
       return llvm::Error::success();
-    auto AddrOrErr = hsa::executableSymbolGetAddress(Core, Sym);
+    auto AddrOrErr = hsa::executableSymbolGetAddress(CoreTable, Sym);
     LUTHIER_RETURN_ON_ERROR(AddrOrErr.takeError());
     LUTHIER_RETURN_ON_ERROR(hsa::executableDefineExternalAgentGlobalVariable(
-        Core, Exec, Agent, Name, reinterpret_cast<const void *>(*AddrOrErr)));
+        CoreTable, Exec, Agent, Name,
+        reinterpret_cast<const void *>(*AddrOrErr)));
     LLVM_DEBUG(luthier::dbgs()
                << "[InstrumentedKernelLoaderAndLauncher] bound '" << Name
                << "' at " << llvm::format_hex(*AddrOrErr, 18)
@@ -808,8 +803,7 @@ InstrumentedKernelLoaderAndLauncher::defineGlobalsOfAllLoadedCodeObjects(
   // name collision with a device function's.
   for (const InstrumentedRecord &Rec : PreferredFirst)
     for (const auto &NameAndSym : Rec.NameToVarSymbol)
-      LUTHIER_RETURN_ON_ERROR(
-          bind(NameAndSym.getKey(), NameAndSym.getValue()));
+      LUTHIER_RETURN_ON_ERROR(bind(NameAndSym.getKey(), NameAndSym.getValue()));
 
   // Then every other instrumented kernel code object on this agent.
   for (const auto &[EntryKey, CodeObjects] : ByOriginal) {
@@ -828,8 +822,7 @@ InstrumentedKernelLoaderAndLauncher::defineGlobalsOfAllLoadedCodeObjects(
     if (Rec.Agent.handle != Agent.handle)
       continue;
     for (const auto &NameAndSym : Rec.NameToVarSymbol)
-      LUTHIER_RETURN_ON_ERROR(
-          bind(NameAndSym.getKey(), NameAndSym.getValue()));
+      LUTHIER_RETURN_ON_ERROR(bind(NameAndSym.getKey(), NameAndSym.getValue()));
   }
 
   return llvm::Error::success();
@@ -853,15 +846,13 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
       OriginalKD != nullptr,
       "Null kernel-descriptor pointer passed to loadInstrumented"));
 
-  const auto Core = CoreApi.getTable();
-
   // Resolve the agent that owns the kernel-descriptor allocation via
   // hsa_amd_pointer_info (works for loader-published and pool allocations).
   auto KDAddr = reinterpret_cast<uint64_t>(OriginalKD);
   hsa_amd_pointer_info_t PointerInfo{};
   PointerInfo.size = sizeof(hsa_amd_pointer_info_t);
   LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-      AmdExt.getTable().callFunction<hsa_amd_pointer_info>(
+      AmdExtTable.callFunction<hsa_amd_pointer_info>(
           const_cast<void *>(reinterpret_cast<const void *>(OriginalKD)),
           &PointerInfo, /*alloc=*/nullptr, /*num_agents_accessible=*/nullptr,
           /*accessible=*/nullptr),
@@ -926,7 +917,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
   // Stand up the HSA executable. A first code object is self-contained (its
   // device globals are defined in its own copy); an addition resolves its
   // undefined globals against the ones already loaded under this key.
-  auto ExecOrErr = hsa::executableCreate(Core);
+  auto ExecOrErr = hsa::executableCreate(CoreTable);
   LUTHIER_RETURN_ON_ERROR(ExecOrErr.takeError());
   hsa_executable_t Exec = *ExecOrErr;
 
@@ -936,27 +927,28 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
     if (auto Err =
             defineGlobalsOfPriorCodeObjects(EntryIt->second, Exec, Agent))
       return llvm::joinErrors(std::move(Err),
-                              hsa::executableDestroy(Core, Exec));
+                              hsa::executableDestroy(CoreTable, Exec));
   }
 
   auto ReaderOrErr =
-      hsa::codeObjectReaderCreateFromMemory(Core, RelocRef.getBuffer());
+      hsa::codeObjectReaderCreateFromMemory(CoreTable, RelocRef.getBuffer());
   if (!ReaderOrErr)
     return llvm::joinErrors(ReaderOrErr.takeError(),
-                            hsa::executableDestroy(Core, Exec));
+                            hsa::executableDestroy(CoreTable, Exec));
   hsa_code_object_reader_t Reader = *ReaderOrErr;
 
   auto Fail = [&](llvm::Error E) -> llvm::Error {
     return llvm::joinErrors(
-        llvm::joinErrors(std::move(E), hsa::executableDestroy(Core, Exec)),
-        hsa::codeObjectReaderDestroy(Reader, Core));
+        llvm::joinErrors(std::move(E), hsa::executableDestroy(CoreTable, Exec)),
+        hsa::codeObjectReaderDestroy(Reader, CoreTable));
   };
 
-  if (auto Err = hsa::executableLoadAgentCodeObject(Core, Exec, Reader, Agent)
-                     .takeError())
+  if (auto Err =
+          hsa::executableLoadAgentCodeObject(CoreTable, Exec, Reader, Agent)
+              .takeError())
     return Fail(std::move(Err));
 
-  if (auto Err = hsa::executableFreeze(Core, Exec))
+  if (auto Err = hsa::executableFreeze(CoreTable, Exec))
     return Fail(std::move(Err));
 
   // Parse the code object's metadata once: every kernel's hidden-argument
@@ -1030,16 +1022,14 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
   // instrumented kernel — including its injected payloads — may reference
   // the same buffers on every dispatch (a printf-carrying payload keeps
   // asking the hostcall service for slots for the record's whole life).
-  auto AnyRecordKernelDeclares =
-      [&](amdgpu::hsamd::ValueKind Kind) {
-        return (CtorKernelOrErr->has_value() &&
-                declaresHiddenArg(**CtorKernelOrErr, Kind)) ||
-               (Rec.DtorKernel && declaresHiddenArg(*Rec.DtorKernel, Kind)) ||
-               (Rec.Kernel && declaresHiddenArg(*Rec.Kernel, Kind));
-      };
+  auto AnyRecordKernelDeclares = [&](amdgpu::hsamd::ValueKind Kind) {
+    return (CtorKernelOrErr->has_value() &&
+            declaresHiddenArg(**CtorKernelOrErr, Kind)) ||
+           (Rec.DtorKernel && declaresHiddenArg(*Rec.DtorKernel, Kind)) ||
+           (Rec.Kernel && declaresHiddenArg(*Rec.Kernel, Kind));
+  };
 
-  if (AnyRecordKernelDeclares(
-          amdgpu::hsamd::ValueKind::HiddenHostcallBuffer)) {
+  if (AnyRecordKernelDeclares(amdgpu::hsamd::ValueKind::HiddenHostcallBuffer)) {
     auto HostcallBufferOrErr = createAndRegisterHostcallBuffer(Agent);
     if (!HostcallBufferOrErr)
       return Fail(HostcallBufferOrErr.takeError());
@@ -1058,7 +1048,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
   };
 
   if (AnyRecordKernelDeclares(amdgpu::hsamd::ValueKind::HiddenHeapV1)) {
-    auto HeapOrErr = DeviceHeapBuffer::create(AmdExt.getTable(), Agent);
+    auto HeapOrErr = DeviceHeapBuffer::create(AmdExtTable, Agent);
     if (!HeapOrErr)
       return FailWithRecord(HeapOrErr.takeError());
     Rec.HeapBuffer = std::move(*HeapOrErr);
@@ -1076,17 +1066,17 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
 
   // Harvest this executable's device-global variable symbols for host readback.
   auto HarvestCb = [&](hsa_executable_symbol_t Sym) -> llvm::Error {
-    auto KindOrErr = hsa::executableSymbolGetType(Core, Sym);
+    auto KindOrErr = hsa::executableSymbolGetType(CoreTable, Sym);
     LUTHIER_RETURN_ON_ERROR(KindOrErr.takeError());
     if (*KindOrErr != HSA_SYMBOL_KIND_VARIABLE)
       return llvm::Error::success();
-    auto NameOrErr = hsa::executableSymbolGetName(Core, Sym);
+    auto NameOrErr = hsa::executableSymbolGetName(CoreTable, Sym);
     LUTHIER_RETURN_ON_ERROR(NameOrErr.takeError());
     Rec.NameToVarSymbol[*NameOrErr] = Sym;
     return llvm::Error::success();
   };
   if (auto Err =
-          hsa::executableIterateAgentSymbols(Core, Exec, Agent, HarvestCb))
+          hsa::executableIterateAgentSymbols(CoreTable, Exec, Agent, HarvestCb))
     return FailWithRecord(std::move(Err));
 
   // Allocate + publish the managed variables this instrumented copy carries,
@@ -1100,8 +1090,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
   // relocatable carried one, now that the managed variables it may
   // reference have been published. Runs once, synchronously.
   if (CtorKernelOrErr->has_value()) {
-    if (auto Err =
-            launchSingleWorkItemKernelAndWait(Rec, **CtorKernelOrErr))
+    if (auto Err = launchSingleWorkItemKernelAndWait(Rec, **CtorKernelOrErr))
       return FailWithRecord(std::move(Err));
   }
 
@@ -1123,8 +1112,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumented(
 // loadInstrumentedDeviceFunction
 //===----------------------------------------------------------------------===//
 
-llvm::Error
-InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
+llvm::Error InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
     std::unique_ptr<llvm::MemoryBuffer> Relocatable,
     const llvm::amdhsa::kernel_descriptor_t *EnclosingKD, uint64_t Preset) {
   LLVM_DEBUG(
@@ -1132,14 +1120,12 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
       << "[InstrumentedKernelLoaderAndLauncher] loadInstrumentedDeviceFunction "
       << "EnclosingKD=" << EnclosingKD << " preset=" << Preset << "\n");
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
-      Relocatable != nullptr,
-      "Null relocatable MemoryBuffer passed to loadInstrumentedDeviceFunction"));
+      Relocatable != nullptr, "Null relocatable MemoryBuffer passed to "
+                              "loadInstrumentedDeviceFunction"));
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
       EnclosingKD != nullptr,
       "Null enclosing kernel-descriptor pointer passed to "
       "loadInstrumentedDeviceFunction"));
-
-  const auto Core = CoreApi.getTable();
 
   // Resolve the owning agent from the enclosing kernel-descriptor's HSA
   // pointer info — the KD is loaded into agent-visible memory, so its
@@ -1148,7 +1134,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
   hsa_amd_pointer_info_t PointerInfo{};
   PointerInfo.size = sizeof(hsa_amd_pointer_info_t);
   LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-      AmdExt.getTable().callFunction<hsa_amd_pointer_info>(
+      AmdExtTable.callFunction<hsa_amd_pointer_info>(
           const_cast<void *>(reinterpret_cast<const void *>(EnclosingKD)),
           &PointerInfo,
           /*alloc=*/nullptr, /*num_agents_accessible=*/nullptr,
@@ -1168,7 +1154,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
   llvm::SmallVector<char, 0> LinkedBuf;
   LUTHIER_RETURN_ON_ERROR(linker::linkRelocatableToExecutable(
       llvm::ArrayRef<char>(Relocatable->getBufferStart(),
-                            Relocatable->getBufferSize()),
+                           Relocatable->getBufferSize()),
       LinkedBuf));
   auto Linked = std::make_unique<llvm::SmallVectorMemoryBuffer>(
       std::move(LinkedBuf), "luthier.instrumented.devfunc.linked",
@@ -1182,7 +1168,7 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
   // the just-lifted device function's references to Luthier's runtime
   // resolver globals (\c EntryPointToTraceFunctionAddrMap and friends) and
   // to any kernel-side device globals the tool published resolve.
-  auto ExecOrErr = hsa::executableCreate(Core);
+  auto ExecOrErr = hsa::executableCreate(CoreTable);
   LUTHIER_RETURN_ON_ERROR(ExecOrErr.takeError());
   hsa_executable_t Exec = *ExecOrErr;
 
@@ -1207,33 +1193,36 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
   // objects go first so its definitions win any name collision.
   if (auto Err = defineGlobalsOfAllLoadedCodeObjects(
           Exec, Agent,
-          ParentCodeObjects ? llvm::ArrayRef<InstrumentedRecord>(
-                                  *ParentCodeObjects)
-                            : llvm::ArrayRef<InstrumentedRecord>{}))
-    return llvm::joinErrors(std::move(Err), hsa::executableDestroy(Core, Exec));
+          ParentCodeObjects
+              ? llvm::ArrayRef<InstrumentedRecord>(*ParentCodeObjects)
+              : llvm::ArrayRef<InstrumentedRecord>{}))
+    return llvm::joinErrors(std::move(Err),
+                            hsa::executableDestroy(CoreTable, Exec));
 
   auto ReaderOrErr =
-      hsa::codeObjectReaderCreateFromMemory(Core, RelocRef.getBuffer());
+      hsa::codeObjectReaderCreateFromMemory(CoreTable, RelocRef.getBuffer());
   if (!ReaderOrErr)
     return llvm::joinErrors(ReaderOrErr.takeError(),
-                            hsa::executableDestroy(Core, Exec));
+                            hsa::executableDestroy(CoreTable, Exec));
   hsa_code_object_reader_t Reader = *ReaderOrErr;
 
   auto Fail = [&](llvm::Error E) -> llvm::Error {
     return llvm::joinErrors(
-        llvm::joinErrors(std::move(E), hsa::executableDestroy(Core, Exec)),
-        hsa::codeObjectReaderDestroy(Reader, Core));
+        llvm::joinErrors(std::move(E), hsa::executableDestroy(CoreTable, Exec)),
+        hsa::codeObjectReaderDestroy(Reader, CoreTable));
   };
 
-  if (auto Err = hsa::executableLoadAgentCodeObject(Core, Exec, Reader, Agent)
-                     .takeError())
+  if (auto Err =
+          hsa::executableLoadAgentCodeObject(CoreTable, Exec, Reader, Agent)
+              .takeError())
     return Fail(std::move(Err));
-  if (auto Err = hsa::executableFreeze(Core, Exec))
+  if (auto Err = hsa::executableFreeze(CoreTable, Exec))
     return Fail(std::move(Err));
 
   // Run the constructor kernel
   {
-    auto ParsedOrErr = object::AMDGCNObjectFile::createAMDGCNObjectFile(RelocRef);
+    auto ParsedOrErr =
+        object::AMDGCNObjectFile::createAMDGCNObjectFile(RelocRef);
     if (!ParsedOrErr)
       return Fail(ParsedOrErr.takeError());
     std::unique_ptr<object::AMDGCNObjectFile> Parsed = std::move(*ParsedOrErr);
@@ -1243,8 +1232,8 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
       return Fail(MDDocOrErr.takeError());
     llvm::msgpack::Document &MetadataDoc = **MDDocOrErr;
 
-    auto CtorKernelOrErr = findKernelIfPresent(*Parsed, MetadataDoc, Exec, Agent,
-                                               GlobalCtorKernelName);
+    auto CtorKernelOrErr = findKernelIfPresent(*Parsed, MetadataDoc, Exec,
+                                               Agent, GlobalCtorKernelName);
     if (!CtorKernelOrErr)
       return Fail(CtorKernelOrErr.takeError());
 
@@ -1269,18 +1258,17 @@ InstrumentedKernelLoaderAndLauncher::loadInstrumentedDeviceFunction(
   // Harvest this code object's device-global variables so the *next* device
   // function we bring up can be bound against them — its constructor may have
   // published the resolver-table storage everything after it reads.
-  auto HarvestDevFuncGlobals =
-      [&](hsa_executable_symbol_t Sym) -> llvm::Error {
-    auto KindOrErr = hsa::executableSymbolGetType(Core, Sym);
+  auto HarvestDevFuncGlobals = [&](hsa_executable_symbol_t Sym) -> llvm::Error {
+    auto KindOrErr = hsa::executableSymbolGetType(CoreTable, Sym);
     LUTHIER_RETURN_ON_ERROR(KindOrErr.takeError());
     if (*KindOrErr != HSA_SYMBOL_KIND_VARIABLE)
       return llvm::Error::success();
-    auto NameOrErr = hsa::executableSymbolGetName(Core, Sym);
+    auto NameOrErr = hsa::executableSymbolGetName(CoreTable, Sym);
     LUTHIER_RETURN_ON_ERROR(NameOrErr.takeError());
     Rec.NameToVarSymbol[*NameOrErr] = Sym;
     return llvm::Error::success();
   };
-  if (auto Err = hsa::executableIterateAgentSymbols(Core, Exec, Agent,
+  if (auto Err = hsa::executableIterateAgentSymbols(CoreTable, Exec, Agent,
                                                     HarvestDevFuncGlobals))
     return Fail(std::move(Err));
 
@@ -1302,7 +1290,6 @@ llvm::Expected<
 InstrumentedKernelLoaderAndLauncher::findKernelIfPresent(
     const object::AMDGCNObjectFile &Obj, llvm::msgpack::Document &MetadataDoc,
     hsa_executable_t Exec, hsa_agent_t Agent, llvm::StringRef KernelName) {
-  const auto Core = CoreApi.getTable();
   const std::string KDName = (KernelName + ".kd").str();
 
   // The kernel descriptor is a 64-byte object the compiler emitted into the
@@ -1330,7 +1317,7 @@ InstrumentedKernelLoaderAndLauncher::findKernelIfPresent(
   // The loader publishes the same descriptor on the device; that address is
   // what an AQL packet's kernel_object takes.
   auto DeviceSymOrErr =
-      hsa::executableGetSymbolByName(Core, Exec, KDName, Agent);
+      hsa::executableGetSymbolByName(CoreTable, Exec, KDName, Agent);
   LUTHIER_RETURN_ON_ERROR(DeviceSymOrErr.takeError());
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
       DeviceSymOrErr->has_value(),
@@ -1339,7 +1326,8 @@ InstrumentedKernelLoaderAndLauncher::findKernelIfPresent(
                     "defines one",
                     KDName)));
   Info.Symbol = **DeviceSymOrErr;
-  auto KDDeviceAddrOrErr = hsa::executableSymbolGetAddress(Core, Info.Symbol);
+  auto KDDeviceAddrOrErr =
+      hsa::executableSymbolGetAddress(CoreTable, Info.Symbol);
   LUTHIER_RETURN_ON_ERROR(KDDeviceAddrOrErr.takeError());
   Info.KDDeviceAddress = *KDDeviceAddrOrErr;
 
@@ -1427,10 +1415,10 @@ InstrumentedKernelLoaderAndLauncher::getMaxPrivateSegmentSize(
 
   // An unrecognized processor parses as major version 0 and takes the
   // narrower, always-valid field width.
-  const unsigned FieldBits = llvm::AMDGPU::getIsaVersion(*GPUNameOrErr).Major >=
-                                     12
-                                 ? WaveSizeFieldBitsGFX12
-                                 : WaveSizeFieldBits;
+  const unsigned FieldBits =
+      llvm::AMDGPU::getIsaVersion(*GPUNameOrErr).Major >= 12
+          ? WaveSizeFieldBitsGFX12
+          : WaveSizeFieldBits;
   const uint64_t MaxPerWave =
       ((uint64_t{1} << FieldBits) - 1) * ScratchGranuleBytes;
   const uint64_t MaxPerWorkItem = MaxPerWave / *WavefrontSizeOrErr;
@@ -1585,7 +1573,7 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::writeHiddenKernelArguments(
 llvm::Expected<HostcallListener *>
 InstrumentedKernelLoaderAndLauncher::getOrCreateHostcallListener() {
   if (!Listener) {
-    auto ListenerOrErr = HostcallListener::create(CoreApi.getTable());
+    auto ListenerOrErr = HostcallListener::create(CoreTable);
     LUTHIER_RETURN_ON_ERROR(ListenerOrErr.takeError());
     Listener = std::move(*ListenerOrErr);
   }
@@ -1601,8 +1589,8 @@ InstrumentedKernelLoaderAndLauncher::createAndRegisterHostcallBuffer(
   // These kernels are dispatched over a single work-item, so one wave can
   // ever have a request outstanding. Sizing the buffer for the agent's peak
   // occupancy the way HIP does would cost tens of megabytes for nothing.
-  auto BufferOrErr = HostcallBufferAllocation::create(
-      CoreApi.getTable(), AmdExt.getTable(), Agent, /*NumWaves=*/1);
+  auto BufferOrErr = HostcallBufferAllocation::create(CoreTable, AmdExtTable,
+                                                      Agent, /*NumWaves=*/1);
   LUTHIER_RETURN_ON_ERROR(BufferOrErr.takeError());
 
   (*ListenerOrErr)->addBuffer((*BufferOrErr)->getBuffer());
@@ -1622,8 +1610,6 @@ void InstrumentedKernelLoaderAndLauncher::unregisterHostcallBuffer(
 llvm::Error
 InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
     const InstrumentedRecord &Rec, const LoadedKernelInfo &Kernel) {
-  const auto Core = CoreApi.getTable();
-  const auto AmdExtTbl = AmdExt.getTable();
   const hsa_agent_t Agent = Rec.Agent;
 
   LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
@@ -1639,29 +1625,29 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
   uint32_t PrivateSegmentSize = KD.private_segment_fixed_size;
   if (usesDynamicStack(KD)) {
     llvm::Expected<uint32_t> MaxPrivateSegmentSizeOrErr =
-        getMaxPrivateSegmentSize(Core, Agent);
+        getMaxPrivateSegmentSize(CoreTable, Agent);
     LUTHIER_RETURN_ON_ERROR(MaxPrivateSegmentSizeOrErr.takeError());
     PrivateSegmentSize =
         std::max(PrivateSegmentSize, *MaxPrivateSegmentSizeOrErr);
   }
 
-  auto QueueSizeOrErr = hsa::agentGetQueueMinSize(Core, Agent);
+  auto QueueSizeOrErr = hsa::agentGetQueueMinSize(CoreTable, Agent);
   LUTHIER_RETURN_ON_ERROR(QueueSizeOrErr.takeError());
 
-  auto QueueOrErr = hsa::queueCreate(Core, Agent, *QueueSizeOrErr);
+  auto QueueOrErr = hsa::queueCreate(CoreTable, Agent, *QueueSizeOrErr);
   LUTHIER_RETURN_ON_ERROR(QueueOrErr.takeError());
   hsa_queue_t *Queue = *QueueOrErr;
 
-  auto SignalOrErr = hsa::signalCreate(Core, 1);
+  auto SignalOrErr = hsa::signalCreate(CoreTable, 1);
   if (!SignalOrErr)
     return llvm::joinErrors(SignalOrErr.takeError(),
-                            hsa::queueDestroy(Core, Queue));
+                            hsa::queueDestroy(CoreTable, Queue));
   hsa_signal_t Signal = *SignalOrErr;
 
   auto Cleanup = [&](llvm::Error E) -> llvm::Error {
     return llvm::joinErrors(
-        llvm::joinErrors(std::move(E), hsa::signalDestroy(Core, Signal)),
-        hsa::queueDestroy(Core, Queue));
+        llvm::joinErrors(std::move(E), hsa::signalDestroy(CoreTable, Signal)),
+        hsa::queueDestroy(CoreTable, Queue));
   };
 
   // Build the packet up front so the hidden arguments can be derived from the
@@ -1684,7 +1670,7 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
   // the kernel touches any of them.
   void *KernargPtr = nullptr;
   if (KD.kernarg_size > 0) {
-    auto KernargRegionOrErr = hsa::agentFindKernargRegion(Core, Agent);
+    auto KernargRegionOrErr = hsa::agentFindKernargRegion(CoreTable, Agent);
     if (!KernargRegionOrErr)
       return Cleanup(KernargRegionOrErr.takeError());
     if (!KernargRegionOrErr->has_value())
@@ -1693,7 +1679,7 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
           "segment of the constructor/destructor kernel at {2:x}",
           Agent.handle, KD.kernarg_size, Kernel.KDDeviceAddress)));
     auto KernargOrErr =
-        hsa::memoryAllocate(Core, **KernargRegionOrErr, KD.kernarg_size);
+        hsa::memoryAllocate(CoreTable, **KernargRegionOrErr, KD.kernarg_size);
     if (!KernargOrErr)
       return Cleanup(KernargOrErr.takeError());
     KernargPtr = *KernargOrErr;
@@ -1708,7 +1694,7 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
   llvm::SmallVector<void *, 3> DispatchAllocs;
   auto CleanupDispatchBuffers = [&](llvm::Error E) -> llvm::Error {
     for (void *Ptr : DispatchAllocs)
-      E = llvm::joinErrors(std::move(E), hsa::memoryPoolFree(AmdExtTbl, Ptr));
+      E = llvm::joinErrors(std::move(E), hsa::memoryPoolFree(AmdExtTable, Ptr));
     DispatchAllocs.clear();
     return Cleanup(std::move(E));
   };
@@ -1719,29 +1705,31 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
     if (!HostPoolResolved) {
       llvm::SmallVector<hsa_agent_t, 1> CpuAgents;
       LUTHIER_RETURN_ON_ERROR(
-          hsa::getAllAgentsWithDeviceType<HSA_DEVICE_TYPE_CPU>(Core, CpuAgents));
+          hsa::getAllAgentsWithDeviceType<HSA_DEVICE_TYPE_CPU>(CoreTable,
+                                                               CpuAgents));
       LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
           !CpuAgents.empty(),
           "No CPU agent available to back a dispatch's hidden arguments."));
-      auto PoolOrErr = selectManagedVarPool(AmdExtTbl, CpuAgents.front());
+      auto PoolOrErr = selectManagedVarPool(AmdExtTable, CpuAgents.front());
       LUTHIER_RETURN_ON_ERROR(PoolOrErr.takeError());
       HostPool = *PoolOrErr;
       HostPoolResolved = true;
     }
-    auto AllocOrErr = hsa::memoryPoolAllocate(AmdExtTbl, HostPool, Size);
+    auto AllocOrErr = hsa::memoryPoolAllocate(AmdExtTable, HostPool, Size);
     LUTHIER_RETURN_ON_ERROR(AllocOrErr.takeError());
     DispatchAllocs.push_back(*AllocOrErr);
 
     const llvm::SmallVector<hsa_agent_t, 1> Agents{Agent};
     LUTHIER_RETURN_ON_ERROR(
-        hsa::agentsAllowAccess(AmdExtTbl, Agents, *AllocOrErr));
+        hsa::agentsAllowAccess(AmdExtTable, Agents, *AllocOrErr));
     return *AllocOrErr;
   };
 
   HiddenArgBufferAddresses Buffers;
   Buffers.HostcallBuffer =
-      Rec.HostcallBufferAlloc ? Rec.HostcallBufferAlloc->getDeviceVisibleAddress()
-                              : nullptr;
+      Rec.HostcallBufferAlloc
+          ? Rec.HostcallBufferAlloc->getDeviceVisibleAddress()
+          : nullptr;
   Buffers.Heap =
       Rec.HeapBuffer ? Rec.HeapBuffer->getDeviceVisibleAddress() : nullptr;
 
@@ -1765,8 +1753,8 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
     auto PtrOrErr = AllocateDispatchBuffer(sizeof(DeviceGridSyncInfo));
     if (!PtrOrErr)
       return CleanupDispatchBuffers(PtrOrErr.takeError());
-    initializeSingleGridSyncInfo(
-        *static_cast<DeviceGridSyncInfo *>(*PtrOrErr), /*NumWorkgroups=*/1);
+    initializeSingleGridSyncInfo(*static_cast<DeviceGridSyncInfo *>(*PtrOrErr),
+                                 /*NumWorkgroups=*/1);
     Buffers.GridSyncInfo = *PtrOrErr;
   }
 
@@ -1778,7 +1766,8 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
     if (!PtrOrErr)
       return CleanupDispatchBuffers(PtrOrErr.takeError());
     if (auto Err = LUTHIER_GENERIC_ERROR_CHECK(
-            reinterpret_cast<uintptr_t>(*PtrOrErr) % DeviceAqlWrapAlignment == 0,
+            reinterpret_cast<uintptr_t>(*PtrOrErr) % DeviceAqlWrapAlignment ==
+                0,
             llvm::formatv("A device-enqueue completion action must be aligned "
                           "to {0} bytes; the pool returned {1}",
                           DeviceAqlWrapAlignment, *PtrOrErr)))
@@ -1789,7 +1778,8 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
 
   auto CleanupAll = [&](llvm::Error E) -> llvm::Error {
     if (KernargPtr)
-      E = llvm::joinErrors(std::move(E), hsa::memoryFree(Core, KernargPtr));
+      E = llvm::joinErrors(std::move(E),
+                           hsa::memoryFree(CoreTable, KernargPtr));
     return CleanupDispatchBuffers(std::move(E));
   };
 
@@ -1801,9 +1791,9 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
 
   // Reserve a slot in the queue's ring buffer and spin until it's free.
   const uint64_t WriteIdx =
-      Core.callFunction<hsa_queue_add_write_index_screlease>(Queue, 1);
+      CoreTable.callFunction<hsa_queue_add_write_index_screlease>(Queue, 1);
   while (WriteIdx -
-             Core.callFunction<hsa_queue_load_read_index_scacquire>(Queue) >=
+             CoreTable.callFunction<hsa_queue_load_read_index_scacquire>(Queue) >=
          Queue->size) {
   }
 
@@ -1820,18 +1810,18 @@ InstrumentedKernelLoaderAndLauncher::launchSingleWorkItemKernelAndWait(
   __atomic_store_n(reinterpret_cast<uint16_t *>(Packet), Header,
                    __ATOMIC_RELEASE);
 
-  Core.callFunction<hsa_signal_store_screlease>(
+  CoreTable.callFunction<hsa_signal_store_screlease>(
       Queue->doorbell_signal, static_cast<hsa_signal_value_t>(WriteIdx));
 
-  hsa::signalWait(Core, Signal, HSA_SIGNAL_CONDITION_LT, 1);
+  hsa::signalWait(CoreTable, Signal, HSA_SIGNAL_CONDITION_LT, 1);
 
   // The kernel has finished, so nothing is still bump-allocating out of the
   // printf buffer: render whatever it wrote.
   llvm::Error E = llvm::Error::success();
   if (Buffers.PrintfBuffer)
-    E = drainPrintfBuffer(llvm::ArrayRef<uint8_t>(
-                              static_cast<const uint8_t *>(Buffers.PrintfBuffer),
-                              DefaultPrintfBufferSize),
+    E = drainPrintfBuffer(llvm::ArrayRef<uint8_t>(static_cast<const uint8_t *>(
+                                                      Buffers.PrintfBuffer),
+                                                  DefaultPrintfBufferSize),
                           Rec.PrintfFormatStrings);
 
   return CleanupAll(std::move(E));

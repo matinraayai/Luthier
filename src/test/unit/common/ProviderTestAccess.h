@@ -31,8 +31,8 @@ namespace luthier::test {
 
 template <rocprofiler_intercept_table_t TableType>
 struct ProviderTestAccess
-    : luthier::rocprofiler::ApiTableRegistrationCallbackProvider<TableType> {
-  using Base =
+    : luthier::rocprofiler::HsaApiTableRegistrationCallbackProvider<TableType> {
+  using Bas-e =
       luthier::rocprofiler::ApiTableRegistrationCallbackProvider<TableType>;
 
   /// Drives the registration callback exactly as rocprofiler-sdk would, with

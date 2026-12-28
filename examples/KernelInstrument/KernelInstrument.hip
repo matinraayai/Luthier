@@ -41,8 +41,8 @@
 #include <luthier/Tooling/HsaMemoryAllocationAccessor.h>
 #include <luthier/Intrinsic/Intrinsics.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/ApiTableSnapshot.h>
-#include <luthier/Rocprofiler/RocprofilerSdkLibrary.h>
+#include <luthier/Rocprofiler/HsaApiTableSnapshot.h>
+#include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
 #include <luthier/ToolCodeGen/EntryPoint.h>
 #include <luthier/ToolCodeGen/FunctionAnnotations.h>
@@ -61,7 +61,7 @@
 namespace {
 
 struct KernelInstrumentTool
-    : public luthier::Tool<KernelInstrumentTool, llvm::MachineFunction> {
+    : public luthier::Tool<KernelInstrumentTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],
@@ -112,12 +112,6 @@ LUTHIER_DEFINE_TOOL_OFFLOAD_PARSER_HANDLES(KernelInstrumentTool)
 /// rocprofiler-sdk library of the application; Must outlive the snapshots
 /// and the tool
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>
-    *CoreApiSnapshot{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable> *AmdExtSnapshot{
-    nullptr};
-static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-    *LoaderSnapshot{nullptr};
 
 static llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
 runInstrumentationPipelineForDispatch(
@@ -156,8 +150,10 @@ runInstrumentationPipelineForDispatch(
   MAM.registerPass([&] {
     return luthier::MemoryAllocationAnalysis(
         std::make_unique<luthier::HsaMemoryAllocationAccessor>(
-            T, *::CoreApiSnapshot, *::AmdExtSnapshot,
-            ::LoaderSnapshot->getTable()));
+            T, T.getCoreTable(), T.getAmdExtTable(),
+            luthier::rocprofiler::HsaExtensionTableSnapshotTrait<
+                KernelInstrumentTool,
+                HSA_EXTENSION_AMD_LOADER>::getSnapshot()));
   });
   luthier::amdgpu::hsamd::MetadataParser MetadataParserInstance;
   MAM.registerPass(
@@ -270,12 +266,6 @@ static void atToolFini(void *) {
                                      KernelInstrumentTool::PositionInGroup);
     luthier::outs() << "Kernel Instrument Tool is terminating!\n";
     KernelInstrumentTool::destroyInstance();
-    delete LoaderSnapshot;
-    LoaderSnapshot = nullptr;
-    delete AmdExtSnapshot;
-    AmdExtSnapshot = nullptr;
-    delete CoreApiSnapshot;
-    CoreApiSnapshot = nullptr;
     delete RocprofilerLib;
     RocprofilerLib = nullptr;
     luthier::finalizeStreams();
@@ -299,23 +289,11 @@ static void atToolInit(void *) {
     RocprofilerLib =
         new luthier::DynamicLibrary(std::move(*RocprofilerLibOrErr));
 
-    CoreApiSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    AmdExtSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    LoaderSnapshot = new luthier::rocprofiler::HsaExtensionTableSnapshot<
-        HSA_EXTENSION_AMD_LOADER>(*RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
+    if (auto RegErr =
+            KernelInstrumentTool::registerRocprofilerCallbacks(*RocprofilerLib))
+      llvm::report_fatal_error(std::move(RegErr));
 
-    KernelInstrumentTool::createInstance(*RocprofilerLib, *CoreApiSnapshot,
-                                         *AmdExtSnapshot, *LoaderSnapshot, Err);
+    KernelInstrumentTool::createInstance(Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 

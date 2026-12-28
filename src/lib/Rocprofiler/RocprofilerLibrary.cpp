@@ -1,4 +1,4 @@
-//===-- ApiTableWrapperInstaller.h -------------------------------*- C++-*-===//
+//===-- RocprofilerLibrary.cpp --------------------------------------------===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,16 +14,15 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file
-/// Umbrella header pulling in both the HSA and HIP API table wrapper
-/// installers.
-/// \note Consumers that only need one library should include the
-/// library-specific header (\c HsaApiTableWrapperInstaller.h or
-/// \c HipApiTableWrapperInstaller.h) directly to avoid pulling in the other
-/// library's headers.
+/// Implements utilities for opening the rocprofiler-sdk library.
 //===----------------------------------------------------------------------===//
-#ifndef LUTHIER_ROCPROFILER_API_TABLE_WRAPPER_INSTALLER_H
-#define LUTHIER_ROCPROFILER_API_TABLE_WRAPPER_INSTALLER_H
-#include "luthier/Rocprofiler/HipApiTableWrapperInstaller.h"
-#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/Rocprofiler/RocprofilerLibrary.h"
 
-#endif
+namespace luthier::rocprofiler {
+
+llvm::Expected<DynamicLibrary> openRocprofilerSdkLibrary(Lmid_t Lmid) {
+  return DynamicLibrary::openInNamespace(Lmid, "librocprofiler-sdk.so",
+                                         RTLD_NOW | RTLD_LOCAL);
+}
+
+} // namespace luthier::rocprofiler

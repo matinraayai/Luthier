@@ -1,4 +1,4 @@
-//===-- ApiTable.h ----------------------------------------------*- C++ -*-===//
+//===-- RocprofilerLibrary.h ------------------------------------*- C++ -*-===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +14,14 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 /// \file
-/// Defines the set of API entries for rocprofiler-sdk.
+/// Declares utilities for obtaining a \c luthier::DynamicLibrary handle to
+/// the rocprofiler-sdk library used by the target application.
 //===----------------------------------------------------------------------===//
-#ifndef LUTHIER_ROCPROFILER_API_TABLE_H
-#define LUTHIER_ROCPROFILER_API_TABLE_H
+#ifndef LUTHIER_ROCPROFILER_ROCPROFILER_SDK_LIBRARY_H
+#define LUTHIER_ROCPROFILER_ROCPROFILER_SDK_LIBRARY_H
+#include "luthier/Common/DynamicLibrary.h"
 #include "luthier/Common/DynamicLibraryFunctionEntry.h"
+#include <llvm/Support/Error.h>
 #include <rocprofiler-sdk/agent.h>
 #include <rocprofiler-sdk/buffer.h>
 #include <rocprofiler-sdk/buffer_tracing.h>
@@ -56,6 +59,11 @@
 
 #if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 3, 0)
 #include <rocprofiler-sdk/experimental/spm.h>
+#endif
+
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 6, 0)
+#include <rocprofiler-sdk/experimental/range_replay.h>
+#include <rocprofiler-sdk/experimental/synchronize_contexts.h>
 #endif
 
 #if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 0, 0)
@@ -219,6 +227,44 @@ LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
 LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_configure_spm_service)
 #endif
 
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 4, 2)
+/* rocprofiler-sdk/dispatch_counting_service.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_dispatch_counting_service_set_agents)
+/* rocprofiler-sdk/experimental/spm.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_configure_spm_device_counting_service)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_spm_dispatch_counting_service_set_agents)
+#endif
+
+#if ROCPROFILER_SDK_VERSION >= ROCPROFILER_SDK_COMPUTE_VERSION(1, 6, 0)
+/* rocprofiler-sdk/experimental/range_replay.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_begin)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_end)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_range_replay_get_host_pass)
+#if !defined(ROCPROFILER_RANGE_REPLAY_NO_HOST_BEGIN_MACRO)
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_range_replay_host_jmpbuf)
+#endif
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(
+    rocprofiler_range_replay_host_track_memory)
+/* rocprofiler-sdk/experimental/synchronize_contexts.h */
+LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY(rocprofiler_synchronize_context)
+#endif
+
 #undef LUTHIER_ROCPROFILER_LIBRARY_FUNCTION_ENTRY
+
+namespace luthier::rocprofiler {
+
+/// \brief Opens the rocprofiler-sdk library inside the linker namespace
+/// \p Lmid, which by default is the namespace of the target application
+/// \param Lmid the linker namespace to open rocprofiler-sdk in
+/// \return an owning \c DynamicLibrary of rocprofiler-sdk, or an
+/// \c llvm::Error if the library failed to open
+llvm::Expected<DynamicLibrary>
+openRocprofilerSdkLibrary(Lmid_t Lmid = LM_ID_BASE);
+
+} // namespace luthier::rocprofiler
 
 #endif

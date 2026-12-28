@@ -247,6 +247,9 @@ DEFINE_HSA_API_INFO(::ImageExtTable, hsa_ext_image_create_with_layout)
 #if HSA_IMAGE_API_TABLE_STEP_VERSION >= 0x01
 DEFINE_HSA_API_INFO(::ImageExtTable, hsa_ext_sampler_create_v2)
 #endif
+#if HSA_IMAGE_API_TABLE_STEP_VERSION >= 0x02
+DEFINE_HSA_API_INFO(::ImageExtTable, hsa_ext_sampler_create_v3)
+#endif
 
 DEFINE_HSA_API_INFO(::FinalizerExtTable, hsa_ext_program_create)
 DEFINE_HSA_API_INFO(::FinalizerExtTable, hsa_ext_program_destroy)
@@ -341,6 +344,19 @@ DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_interop_map_buffer_with_size)
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x13
 DEFINE_HSA_API_INFO(::AmdExtTable,
                     hsa_amd_svm_discard_and_prefetch_batch_async)
+#endif
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x14
+DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_agent_set_attribute)
+#endif
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x15
+DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_vmem_get_vmem_info)
+#endif
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x16
+DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_enable_high_precision_timestamps)
+#endif
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x17
+DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_signal_batch_create)
+DEFINE_HSA_API_INFO(::AmdExtTable, hsa_amd_signal_batch_destroy)
 #endif
 #endif
 

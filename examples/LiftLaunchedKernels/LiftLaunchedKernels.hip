@@ -38,8 +38,8 @@
 #include <luthier/Tooling/Tool.h>
 #include <luthier/Tooling/HsaMemoryAllocationAccessor.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/ApiTableSnapshot.h>
-#include <luthier/Rocprofiler/RocprofilerSdkLibrary.h>
+#include <luthier/Rocprofiler/HsaApiTableSnapshot.h>
+#include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
 #include <luthier/ToolCodeGen/EntryPoint.h>
 #include <luthier/ToolCodeGen/IPPredicatedCFG.h>
@@ -57,7 +57,7 @@
 #define DEBUG_TYPE "luthier-lift-launched-kernels-tool"
 
 struct LiftLaunchedKernelsTool
-    : public luthier::Tool<LiftLaunchedKernelsTool, llvm::MachineFunction> {
+    : public luthier::Tool<LiftLaunchedKernelsTool> {
   using Tool::Tool;
 
   static void patchPCUsagesHostCallback(std::uint64_t Out[2],
@@ -96,12 +96,6 @@ LUTHIER_DEFINE_TOOL_OFFLOAD_PARSER_HANDLES(LiftLaunchedKernelsTool)
 /// rocprofiler-sdk library of the application; Must outlive the snapshots
 /// and the tool
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>
-    *CoreApiSnapshot{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable> *AmdExtSnapshot{
-    nullptr};
-static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-    *LoaderSnapshot{nullptr};
 
 void LiftLaunchedKernelsTool::onPackets(
     const hsa_queue_t &, uint64_t,
@@ -175,8 +169,10 @@ void LiftLaunchedKernelsTool::onPackets(
         M->registerPass([&] {
           return luthier::MemoryAllocationAnalysis(
               std::make_unique<luthier::HsaMemoryAllocationAccessor>(
-                  *this, *::CoreApiSnapshot, *::AmdExtSnapshot,
-                  ::LoaderSnapshot->getTable()));
+                  *this, getCoreTable(), getAmdExtTable(),
+                  luthier::rocprofiler::HsaExtensionTableSnapshotTrait<
+                      LiftLaunchedKernelsTool,
+                      HSA_EXTENSION_AMD_LOADER>::getSnapshot()));
         });
         M->registerPass([&] {
           return luthier::MetadataParserAnalysis(MetadataParserInstance);
@@ -205,12 +201,6 @@ static void atToolFini(void *) {
     luthier::errs() << "Luthier lift launched kernels tool is terminating!\n";
     llvm::llvm_shutdown();
     LiftLaunchedKernelsTool::destroyInstance();
-    delete LoaderSnapshot;
-    LoaderSnapshot = nullptr;
-    delete AmdExtSnapshot;
-    AmdExtSnapshot = nullptr;
-    delete CoreApiSnapshot;
-    CoreApiSnapshot = nullptr;
     delete RocprofilerLib;
     RocprofilerLib = nullptr;
     luthier::finalizeStreams();
@@ -234,21 +224,6 @@ static void atToolInit(void *) {
     RocprofilerLib =
         new luthier::DynamicLibrary(std::move(*RocprofilerLibOrErr));
 
-    CoreApiSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    AmdExtSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    LoaderSnapshot = new luthier::rocprofiler::HsaExtensionTableSnapshot<
-        HSA_EXTENSION_AMD_LOADER>(*RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-
     LLVMInitializeAMDGPUTarget();
     LLVMInitializeAMDGPUTargetInfo();
     LLVMInitializeAMDGPUTargetMC();
@@ -257,9 +232,11 @@ static void atToolInit(void *) {
     LLVMInitializeAMDGPUAsmPrinter();
     LLVMInitializeAMDGPUTargetMCA();
 
-    LiftLaunchedKernelsTool::createInstance(*RocprofilerLib, *CoreApiSnapshot,
-                                            *AmdExtSnapshot, *LoaderSnapshot,
-                                            Err);
+    if (auto RegErr =
+            LiftLaunchedKernelsTool::registerRocprofilerCallbacks(*RocprofilerLib))
+      llvm::report_fatal_error(std::move(RegErr));
+
+    LiftLaunchedKernelsTool::createInstance(Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 

@@ -35,8 +35,8 @@
 ///
 /// \li \c HasAppKernargPrefix == \c true — the instrumented kernel expects the
 ///     original app kernarg address at bytes \c [0,8) and its COV5 hidden-arg
-///     block right after it: <tt>[ app_kernarg_ptr : 64 ][ hidden args ... ]</tt>.
-///     The app's own explicit args are still read through
+///     block right after it: <tt>[ app_kernarg_ptr : 64 ][ hidden args ...
+///     ]</tt>. The app's own explicit args are still read through
 ///     \c app_kernarg_ptr, so no bytes of them appear in the extended buffer
 ///     itself.
 ///
@@ -55,8 +55,8 @@
 /// \c ExtendedKernargBuffer handle. The caller MUST keep that handle alive
 /// until the dispatch completes; releasing early frees memory the device may
 /// still be reading. The typical pattern is to move the handle into the
-/// completion callback keyed on \c hsa_kernel_dispatch_packet_t::completion_signal
-/// and drop it there.
+/// completion callback keyed on
+/// \c hsa_kernel_dispatch_packet_t::completion_signal and drop it there.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
 #define LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
@@ -66,12 +66,11 @@
 #include "luthier/Common/Singleton.h"
 #include "luthier/HSA/Agent.h"
 #include "luthier/HSA/ExecutableSymbol.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
+#include "luthier/ToolCodeGen/Metadata.h"
 #include "luthier/Tooling/DevicePrintf.h"
 #include "luthier/Tooling/HiddenArgBuffers.h"
 #include "luthier/Tooling/HostcallHandler.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/Rocprofiler/ApiTableWrapperInstaller.h"
-#include "luthier/ToolCodeGen/Metadata.h"
 #include <cstdint>
 #include <hsa/hsa.h>
 #include <hsa/hsa_api_trace.h>
@@ -107,9 +106,9 @@ class ExtendedKernargBuffer;
 class InstrumentedKernelLoaderAndLauncher {
 public:
   InstrumentedKernelLoaderAndLauncher(
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
+      hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &Loader);
 
   ~InstrumentedKernelLoaderAndLauncher();
@@ -243,8 +242,7 @@ public:
   ///
   /// Passing an original KD through returns it unchanged, so callers that may
   /// hold either can normalize unconditionally.
-  const llvm::amdhsa::kernel_descriptor_t *
-  getOriginalKernelDescriptor(
+  const llvm::amdhsa::kernel_descriptor_t *getOriginalKernelDescriptor(
       const llvm::amdhsa::kernel_descriptor_t *InstrumentedKD);
 
   /// Resolve a device-global variable \p Name to its
@@ -311,37 +309,16 @@ public:
   /// \c hsa_executable_destroy interceptor.
   llvm::Error invalidateOriginalExec(hsa_executable_t Exec);
 
-  /// Accessors for the HSA API-table snapshots. These expose the underlying,
-  /// pre-interception function pointers so sibling traits (e.g. the
-  /// instrumentation pipeline) can drive HSA from inside a \c withInstance()
-  /// callback. (The tool-code loader is HSA-free and no longer holds these;
-  /// the launcher is now the canonical owner.)
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &
-  getCoreApiTableSnapshot() const {
-    return CoreApi;
-  }
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &
-  getAmdExtTableSnapshot() const {
-    return AmdExt;
-  }
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER> &
-  getLoaderTableSnapshot() const {
-    return Loader;
-  }
-
 protected:
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi;
-  /// AMD extension table — needed for \c hsa_amd_pointer_info and the
-  /// managed-variable allocation paths (memory pools / SVM).
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt;
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-      &Loader;
+  hsa::ApiTableContainer<::CoreApiTable> CoreTable;
+  hsa::ApiTableContainer<::AmdExtTable> AmdExtTable;
+  const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader;
 
   /// Reader/writer lock: \c lookupGlobalVariable takes the reader lock;
-  /// every cache mutation path takes the writer lock. \c overrideWithInstrumented
-  /// takes the writer lock because it allocates the extended kernarg buffer
-  /// out of an HSA kernarg region and needs a consistent view of the record
-  /// while it does so.
+  /// every cache mutation path takes the writer lock.
+  /// \c overrideWithInstrumented takes the writer lock because it allocates the
+  /// extended kernarg buffer out of an HSA kernarg region and needs a
+  /// consistent view of the record while it does so.
   mutable llvm::sys::RWMutex Mutex;
 
   /// Result of one managed-variable storage allocation. Captures everything
@@ -621,11 +598,9 @@ protected:
   ///
   /// \param MetadataDoc \p Obj 's already-parsed metadata document, which the
   /// hidden arguments are read out of.
-  llvm::Expected<std::optional<LoadedKernelInfo>>
-  findKernelIfPresent(const object::AMDGCNObjectFile &Obj,
-                      llvm::msgpack::Document &MetadataDoc,
-                      hsa_executable_t Exec, hsa_agent_t Agent,
-                      llvm::StringRef KernelName);
+  llvm::Expected<std::optional<LoadedKernelInfo>> findKernelIfPresent(
+      const object::AMDGCNObjectFile &Obj, llvm::msgpack::Document &MetadataDoc,
+      hsa_executable_t Exec, hsa_agent_t Agent, llvm::StringRef KernelName);
 
   /// The largest per-work-item private (scratch) segment size that can be
   /// dispatched on \p Agent, in bytes.
@@ -637,9 +612,8 @@ protected:
   /// work-item's private segment for its own use. This mirrors ROCclr's
   /// \c GetMaxStackSize, i.e. the ceiling HIP enforces on
   /// <tt>hipLimitStackSize</tt>.
-  static llvm::Expected<uint32_t>
-  getMaxPrivateSegmentSize(const hsa::ApiTableContainer<::CoreApiTable> &CoreApi,
-                           hsa_agent_t Agent);
+  static llvm::Expected<uint32_t> getMaxPrivateSegmentSize(
+      const hsa::ApiTableContainer<::CoreApiTable> &CoreApi, hsa_agent_t Agent);
 
   /// \returns \c true if \p Kernel declares a hidden argument of kind
   /// \p Kind, i.e. if the dispatch has to supply one.
@@ -667,11 +641,12 @@ protected:
   /// described by \p Packet on \p Queue, pointing each argument that needs a
   /// buffer at the matching member of \p Buffers. Each argument is written at
   /// the \c .offset / \c .size its metadata declares.
-  static llvm::Error writeHiddenKernelArguments(
-      llvm::MutableArrayRef<uint8_t> Kernarg,
-      llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
-      const hsa_kernel_dispatch_packet_t &Packet, const hsa_queue_t &Queue,
-      const HiddenArgBufferAddresses &Buffers);
+  static llvm::Error
+  writeHiddenKernelArguments(llvm::MutableArrayRef<uint8_t> Kernarg,
+                             llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
+                             const hsa_kernel_dispatch_packet_t &Packet,
+                             const hsa_queue_t &Queue,
+                             const HiddenArgBufferAddresses &Buffers);
 
   /// Populate the extended kernarg buffer \p Kernarg per
   /// \ref extended_kernarg_abi "Extended kernarg buffer ABI": prefix
@@ -732,9 +707,8 @@ protected:
   /// structure and the completion action — are allocated for this dispatch
   /// and released with it. A declared \c hidden_printf_buffer is drained onto
   /// the host's \c stdout / \c stderr once the dispatch completes.
-  llvm::Error
-  launchSingleWorkItemKernelAndWait(const InstrumentedRecord &Rec,
-                                    const LoadedKernelInfo &Kernel);
+  llvm::Error launchSingleWorkItemKernelAndWait(const InstrumentedRecord &Rec,
+                                                const LoadedKernelInfo &Kernel);
 
   /// Free an extended kernarg buffer previously handed out by
   /// \c overrideWithInstrumented. \p Ptr must have been allocated from an
@@ -821,9 +795,6 @@ private:
   inline static decltype(hsa_executable_destroy)
       *UnderlyingHsaExecutableDestroyFn{};
 
-  std::unique_ptr<rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>
-      HsaWrapperInstaller;
-
   static hsa_status_t hsaExecutableDestroyWrapper(hsa_executable_t Exec) {
     LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
         UnderlyingHsaExecutableDestroyFn != nullptr,
@@ -841,22 +812,27 @@ private:
   }
 
 public:
-  InstrumentedKernelLoaderAndLauncherTrait(
-      const DynamicLibrary &RocprofilerLib,
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-          &Loader,
-      llvm::Error &Err)
-      : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {
-    llvm::ErrorAsOutParameter EAO(Err);
-    HsaWrapperInstaller = std::make_unique<
-        rocprofiler::HsaApiTableWrapperInstaller<::CoreApiTable>>(
-        RocprofilerLib, Err,
-        std::make_tuple(&::CoreApiTable::hsa_executable_destroy_fn,
-                        std::ref(UnderlyingHsaExecutableDestroyFn),
-                        hsaExecutableDestroyWrapper));
+  /// Registers the rocprofiler-sdk callbacks required by this trait
+  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
+        template registerWrapperInstallation<
+            rocprofiler::HsaFunctionWrapperSpec<
+                hsa_executable_destroy, UnderlyingHsaExecutableDestroyFn,
+                hsaExecutableDestroyWrapper>>(RocprofilerLib);
   }
+
+  InstrumentedKernelLoaderAndLauncherTrait(
+      hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExt,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
+          &Loader)
+      : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {}
 
   ~InstrumentedKernelLoaderAndLauncherTrait() = default;
 

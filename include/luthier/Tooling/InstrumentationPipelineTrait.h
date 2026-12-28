@@ -82,16 +82,14 @@ namespace luthier {
 /// \c InstrumentationPass for the
 /// payload-injection adapter cast to succeed — all of which \c Tool already
 /// supplies.
-/// \tparam TargetUnitT the instrumentation target unit (matches \c Tool's).
-template <typename Derived, typename TargetUnitT = llvm::MachineFunction>
+template <typename Derived>
 class InstrumentationPipelineTrait {
   /// Intrinsic registry storage
   IntrinsicProcessorRegistry Registry;
   /// HSA API tables
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi;
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt;
-  const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-      &VenLoader;
+  hsa::ApiTableContainer<::CoreApiTable> CoreTable;
+  hsa::ApiTableContainer<::AmdExtTable> AmdExtTable;
+  const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader;
 
   Derived &derived() { return static_cast<Derived &>(*this); }
 
@@ -164,7 +162,6 @@ class InstrumentationPipelineTrait {
 
     Singleton<Derived>::withInstance(
         [&](Derived &T) {
-          const auto Core = T.getCoreApiTableSnapshot().getTable();
 
           // The enclosing kernel for everything below has to be the *original*
           // application KD, not the instrumented one the packet points at. The
@@ -186,7 +183,7 @@ class InstrumentationPipelineTrait {
           }
 
           auto DevRead = [&](uint64_t DevAddr, void *HostBuf, size_t Bytes) {
-            return Core.template callFunction<hsa_memory_copy>(
+            return T.getCoreTable().template callFunction<hsa_memory_copy>(
                 HostBuf, reinterpret_cast<void *>(DevAddr), Bytes);
           };
 
@@ -315,11 +312,11 @@ class InstrumentationPipelineTrait {
 
 public:
   InstrumentationPipelineTrait(
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-      const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-          &VenLoader)
-      : CoreApi(CoreApi), AmdExt(AmdExt), VenLoader(VenLoader) {};
+      hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
+          &Loader)
+      : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {};
 
   IntrinsicProcessorRegistry &getIntrinsicProcessorRegistry() {
     return Registry;
@@ -334,9 +331,6 @@ public:
   /// that owns the \p KD on success, \c llvm::Error on failure.
   llvm::Expected<std::unique_ptr<llvm::TargetMachine>>
   buildTargetMachineForKD(const llvm::amdhsa::kernel_descriptor_t *KD) {
-    const auto AmdExtTable = AmdExt.getTable();
-    const auto Core = CoreApi.getTable();
-
     hsa_amd_pointer_info_t PointerInfo{};
     PointerInfo.size = sizeof(hsa_amd_pointer_info_t);
     LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
@@ -348,16 +342,17 @@ public:
 
     llvm::SmallVector<hsa_isa_t, 1> Isas;
     LUTHIER_RETURN_ON_ERROR(
-        luthier::hsa::agentGetSupportedISAs(Core, Agent, Isas));
+        hsa::agentGetSupportedISAs(CoreTable, Agent, Isas));
     LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
         !Isas.empty(), "Agent reports no supported ISAs."));
     hsa_isa_t Isa = Isas.front();
 
-    auto TripleOrErr = luthier::hsa::isaGetTargetTriple(Core, Isa);
+    auto TripleOrErr = hsa::isaGetTargetTriple(CoreTable, Isa);
     LUTHIER_RETURN_ON_ERROR(TripleOrErr.takeError());
-    auto CPUOrErr = luthier::hsa::isaGetGPUName(Core, Isa);
+    auto CPUOrErr = hsa::isaGetGPUName(CoreTable, Isa);
     LUTHIER_RETURN_ON_ERROR(CPUOrErr.takeError());
-    auto FeaturesOrErr = luthier::hsa::isaGetSubTargetFeatures(Core, Isa);
+    auto FeaturesOrErr =
+        hsa::isaGetSubTargetFeatures(CoreTable, Isa);
     LUTHIER_RETURN_ON_ERROR(FeaturesOrErr.takeError());
 
     // Fold the per-kernel wavefront size and CU/WGP execution mode out of the
@@ -419,9 +414,8 @@ public:
     MAM.registerPass([&] {
       return luthier::MemoryAllocationAnalysis(
           std::make_unique<luthier::HsaMemoryAllocationAccessor>(
-              static_cast<const LoadedCodeObjectCache &>(D),
-              D.getCoreApiTableSnapshot(), D.getAmdExtTableSnapshot(),
-              D.getLoaderTableSnapshot().getTable()));
+              static_cast<const LoadedCodeObjectCache &>(D), CoreTable,
+              AmdExtTable, Loader));
     });
 
     if constexpr (requires(Derived &Tool) {

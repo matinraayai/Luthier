@@ -30,9 +30,9 @@ class HsaMemoryAllocationAccessor : public MemoryAllocationAccessor {
 
   const LoadedCodeObjectCache &COC;
 
-  const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreTable;
+  hsa::ApiTableContainer<::CoreApiTable> CoreTable;
 
-  const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExtTable;
+  hsa::ApiTableContainer<::AmdExtTable> AmdExtTable;
 
   const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
       &VenLoaderTable;
@@ -48,8 +48,8 @@ public:
 
   HsaMemoryAllocationAccessor(
       const LoadedCodeObjectCache &COC,
-      const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreTable,
-      const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExtTable,
+      hsa::ApiTableContainer<::CoreApiTable> CoreTable,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
       const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
           &VenLoaderTable)
       : COC(COC), CoreTable(CoreTable), AmdExtTable(AmdExtTable),

@@ -13,17 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-/// \file Tool.h
-/// CRTP base class for Luthier tools.
+/// \file
+/// Defines the CRTP base class inherited by standard Luthier instrumentation
+/// tools.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_TOOL_H
 #define LUTHIER_TOOLING_TOOL_H
 
+#include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/Common/Singleton.h"
-#include "luthier/PassPlugin/LuthierPassPlugin.h"
-#include "luthier/Rocprofiler/ApiTableSnapshot.h"
-#include "luthier/ToolCodeGen/IntrinsicProcessorRegistry.h"
+#include "luthier/Rocprofiler/HsaApiTableSnapshot.h"
+#include "luthier/Rocprofiler/HsaApiTableWrapperInstaller.h"
 #include "luthier/ToolCodeGen/ToolDeviceCodeOffloadParser.h"
 #include "luthier/Tooling/InstrumentationPipelineTrait.h"
 #include "luthier/Tooling/InstrumentedKernelLoaderAndLauncher.h"
@@ -39,62 +40,79 @@
 
 namespace luthier {
 
-/// \brief CRTP base for static HSA tools. Inherits the HIP fat-binary
-/// registration slots and per-agent HSA executable state from
-/// \c ToolDeviceCodeOffloadParser, and the per-process singleton identity
-/// from \c Singleton<Derived>; composes the per-subsystem traits.
-///
-/// \c Singleton<Derived> is listed first so its subobject is constructed before
-/// any trait and destroyed after all of them. Teardown safety itself does not
-/// rely on this ordering: it comes from
-/// \c Singleton<Derived>::destroyInstance(), which unpublishes the tool and
-/// then waits for every in-flight \c withInstance() call to finish before
-/// any destructor runs. A trait's HSA API-table interceptor therefore never
-/// observes a half-destroyed tool.
-///
-/// \par Construction/teardown (see \c Singleton)
-/// Because the trait constructors install HSA API-table interceptors that may
-/// fire on runtime threads, an \c Tool must be constructed and destroyed via
-/// \c createInstance and \c destroyInstance from inside \c rocprofiler's
-/// configure callback.
-///
-/// Installed HSA API-table wrappers are NOT uninstalled at tool teardown;
-/// uninstalling a wrapper the runtime may still call would cause a race
-/// condition. Instead, every trait wrapper does its tool-specific work inside
-/// \c Singleton<Derived>::withInstance(), which keeps the tool alive via a
-/// reference count for the duration of the call. It becomes a forwarding
-/// function once the tool has been destroyed.
-///
-/// \warning Inside a \c withInstance() callback, call HSA only through the
-/// captured \e snapshot tables (the underlying, pre-interception function
-/// pointers held by each trait, e.g. \c CoreApiSnapshot / \c AmdExtSnapshot),
-/// \b never through the live (wrapped) API table. Call each snapshot's
-/// \c forceTriggerApiTableCallback method to force initialize the snapshot
-/// tables before using them if needed.
-template <typename Derived, typename TargetUnitT = llvm::MachineFunction>
-class Tool : public Singleton<Derived>,
-             public LoadedCodeObjectCacheTrait<Derived>,
-             public ToolDeviceCodeOffloadParserTrait<Derived>,
-             public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
-             public InstrumentationPipelineTrait<Derived, TargetUnitT>,
-             public PacketMonitorTrait<Derived> {
+/// \brief CRTP base inherited by standard Luthier tools.
+template <typename Derived>
+class Tool
+    : public Singleton<Derived>,
+      public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::CoreApiTable>,
+      public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::AmdExtTable>,
+      public rocprofiler::HsaExtensionTableSnapshotTrait<
+          Derived, HSA_EXTENSION_AMD_LOADER>,
+      public rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>,
+      public LoadedCodeObjectCacheTrait<Derived>,
+      public ToolDeviceCodeOffloadParserTrait<Derived>,
+      public InstrumentedKernelLoaderAndLauncherTrait<Derived>,
+      public InstrumentationPipelineTrait<Derived>,
+      public PacketMonitorTrait<Derived> {
+  using CoreSnapshotTrait =
+      rocprofiler::HsaApiTableSnapshotTrait<Derived, ::CoreApiTable>;
+  using AmdExtSnapshotTrait =
+      rocprofiler::HsaApiTableSnapshotTrait<Derived, ::AmdExtTable>;
+  using LoaderSnapshotTrait =
+      rocprofiler::HsaExtensionTableSnapshotTrait<Derived,
+                                                  HSA_EXTENSION_AMD_LOADER>;
+
 public:
-  Tool(typename Singleton<Derived>::CreationKey,
-       const DynamicLibrary &RocprofilerLib,
-       const rocprofiler::HsaApiTableSnapshot<::CoreApiTable> &CoreApi,
-       const rocprofiler::HsaApiTableSnapshot<::AmdExtTable> &AmdExt,
-       const rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-           &VenLoader,
-       llvm::Error &Err)
-      : Singleton<Derived>(), LoadedCodeObjectCacheTrait<Derived>(
-                                  RocprofilerLib, CoreApi, VenLoader, Err),
+  hsa::ApiTableContainer<::CoreApiTable> getCoreTable() {
+    return CoreSnapshotTrait::getSnapshot();
+  }
+
+  hsa::ApiTableContainer<::AmdExtTable> getAmdExtTable() {
+    return AmdExtSnapshotTrait::getSnapshot();
+  }
+
+  /// Registers the rocprofiler-sdk callbacks of all the traits of the tool
+  /// \details The snapshot callbacks are registered before any wrapper
+  /// installation callback, so that they are invoked by rocprofiler-sdk
+  /// before the wrappers are installed into the live HSA API table
+  /// \note Must only be invoked once during rocprofiler-sdk's configuration
+  /// stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    LUTHIER_RETURN_ON_ERROR(CoreSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(
+        AmdExtSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(
+        LoaderSnapshotTrait::requestSnapshot(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(
+        LoadedCodeObjectCacheTrait<Derived>::registerRocprofilerCallbacks(
+            RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(
+        InstrumentedKernelLoaderAndLauncherTrait<
+            Derived>::registerRocprofilerCallbacks(RocprofilerLib));
+    LUTHIER_RETURN_ON_ERROR(
+        PacketMonitorTrait<Derived>::registerRocprofilerCallbacks(
+            RocprofilerLib));
+    return llvm::Error::success();
+  }
+
+  Tool(typename Singleton<Derived>::CreationKey, llvm::Error &Err)
+      : Singleton<Derived>(),
+        LoadedCodeObjectCacheTrait<Derived>(getCoreTable(),
+                                            LoaderSnapshotTrait::getSnapshot()),
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
-            RocprofilerLib, CoreApi, AmdExt, VenLoader, Err),
-        InstrumentationPipelineTrait<Derived, TargetUnitT>(CoreApi, AmdExt,
-                                                           VenLoader),
-        PacketMonitorTrait<Derived>(RocprofilerLib, CoreApi, AmdExt, VenLoader,
-                                    Err) {}
+            getCoreTable(), getAmdExtTable(),
+            LoaderSnapshotTrait::getSnapshot()),
+        InstrumentationPipelineTrait<Derived>(
+            getCoreTable(), getAmdExtTable(),
+            LoaderSnapshotTrait::getSnapshot()),
+        PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(),
+                                    LoaderSnapshotTrait::getSnapshot()) {}
 
   /// Convenience overload that takes a HIP host-shadow handle (the
   /// pointer used by HIP to reference a \c __device__ function from the
