@@ -46,8 +46,7 @@ struct HsaFunctionWrapperSpec {
 
 /// \brief a \c Singleton CRTP trait, allowing the \c Derived to request
 /// rocprofiler-sdk to install wrappers inside the HSA API table when it is
-/// registered. The wrappers are only installed when \c Derived is initialized
-/// to avoid any potential lifetime complications
+/// registered
 template <typename Derived> class HsaApiTableWrapperInstallerTrait {
 
   static llvm::Error
