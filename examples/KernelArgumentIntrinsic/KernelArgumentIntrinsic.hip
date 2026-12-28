@@ -209,7 +209,7 @@ void KernelArgumentIntrinsicTool::onPackets(
       if (!InstrStack) {
         llvm::Error StackErr = llvm::Error::success();
         InstrStack = std::make_unique<luthier::InstrumentationStack>(
-            *::CoreApiSnapshot, *::AmdExtSnapshot, StackErr);
+            getCoreTable(), getAmdExtTable(), StackErr);
         LUTHIER_REPORT_FATAL_ON_ERROR(std::move(StackErr));
       }
       LUTHIER_REPORT_FATAL_ON_ERROR(this->launchInstrumented(
@@ -219,13 +219,13 @@ void KernelArgumentIntrinsicTool::onPackets(
       bool MustDestroySignalAfterLaunch = false;
       if (DispatchPacket->completion_signal.handle == 0) {
         LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-            AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
+            getAmdExtTable().callFunction<hsa_amd_signal_create>(
                 0, 0, nullptr, 0, &DispatchPacket->completion_signal),
             "Failed to create a signal for the dispatch packet."));
         MustDestroySignalAfterLaunch = true;
       }
       const hsa_signal_value_t SignalValue =
-          Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
+          getCoreTable().callFunction<hsa_signal_load_scacquire>(
               DispatchPacket->completion_signal);
 
       constexpr auto Timeout =
@@ -234,7 +234,7 @@ void KernelArgumentIntrinsicTool::onPackets(
               .count();
       PacketWriter(DispatchPacket, 1);
       const hsa_signal_value_t Current =
-          Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
+          getCoreTable().callFunction<hsa_signal_wait_relaxed>(
               DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
               SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
       if (Current >= SignalValue)
@@ -243,7 +243,7 @@ void KernelArgumentIntrinsicTool::onPackets(
                           DispatchPacket->completion_signal.handle));
       if (MustDestroySignalAfterLaunch) {
         LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-            Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
+            getCoreTable().callFunction<hsa_signal_destroy>(
                 DispatchPacket->completion_signal),
             "Failed to destroy the dispatch packet's completion signal."));
       }

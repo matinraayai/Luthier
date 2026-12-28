@@ -229,10 +229,6 @@ llvm::Error InstrumentedKernelLoaderAndLauncher::unloadAll() {
   // fatal "Snapshot is not initialized" error from inside exit() and deadlock.
   if (DeviceFuncRecords.empty() && ByOriginal.empty())
     return llvm::Error::success();
-  if (!CoreApi.wasRegistrationCallbackInvoked())
-    return LUTHIER_MAKE_GENERIC_ERROR(
-        "unloadAll: instrumented records exist but the HSA core API table "
-        "snapshot was never initialized");
   llvm::Error E = llvm::Error::success();
   // Tear down device-function records first — they depend on the parent
   // kernel's globals (bound in via defineGlobalsOfPriorCodeObjects at load

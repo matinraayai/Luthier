@@ -32,8 +32,7 @@
 #include <luthier/Intrinsic/Intrinsics.h>
 #include <luthier/LLVM/CodeGenHelpers.h>
 #include <luthier/LLVM/streams.h>
-#include <luthier/Rocprofiler/ApiTableSnapshot.h>
-#include <luthier/Rocprofiler/RocprofilerSdkLibrary.h>
+#include <luthier/Rocprofiler/RocprofilerLibrary.h>
 #include <luthier/Tooling/HsaMemoryAllocationAccessor.h>
 #include <luthier/Tooling/Tool.h>
 #include <luthier/ToolCodeGen/CodeDiscoveryPass.h>
@@ -61,6 +60,7 @@ struct PrintfTestTool
 
   std::recursive_mutex Mutex;
   bool Instrumented = false;
+  std::unique_ptr<luthier::InstrumentationStack> InstrStack;
 
   void onPackets(const hsa_queue_t &Queue, uint64_t PacketIdx,
                  llvm::ArrayRef<luthier::hsa::AqlPacket> Packets,
@@ -77,12 +77,6 @@ __attribute__((device, used)) void PrintfTestTool::printfPayload() {
 LUTHIER_DEFINE_TOOL_OFFLOAD_PARSER_HANDLES(PrintfTestTool)
 
 static luthier::DynamicLibrary *RocprofilerLib{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>
-    *CoreApiSnapshot{nullptr};
-static luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>
-    *AmdExtSnapshot{nullptr};
-static luthier::rocprofiler::HsaExtensionTableSnapshot<HSA_EXTENSION_AMD_LOADER>
-    *LoaderSnapshot{nullptr};
 
 llvm::PreservedAnalyses
 PrintfTestTool::run(luthier::Prototype &P,
@@ -135,61 +129,26 @@ void PrintfTestTool::onPackets(
 
     std::lock_guard<std::recursive_mutex> Lock(Mutex);
 
-    const auto Core = ::CoreApiSnapshot->getTable();
-    const auto AmdExt = ::AmdExtSnapshot->getTable();
-
     const auto *KD =
         reinterpret_cast<const llvm::amdhsa::kernel_descriptor_t *>(
             DispatchPacket->kernel_object);
 
-    bool MustDestroySignalAfterLaunch = false;
-    if (DispatchPacket->completion_signal.handle == 0) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          AmdExt.callFunction<&::AmdExtTable::hsa_amd_signal_create_fn>(
-              0, 0, nullptr, 0, &DispatchPacket->completion_signal),
-          "Failed to create a signal for the dispatch packet."));
-      MustDestroySignalAfterLaunch = true;
-    }
-    const hsa_signal_value_t SignalValue =
-        Core.callFunction<&::CoreApiTable::hsa_signal_load_scacquire_fn>(
-            DispatchPacket->completion_signal);
-
-    luthier::ExtendedKernargBuffer KernargBuf;
-    auto FirstTry =
-        this->overrideWithInstrumented(*DispatchPacket, Queue, 0);
-    if (!FirstTry) {
-      llvm::consumeError(FirstTry.takeError());
+    if (!this->isInstrumented(KD, 0)) {
       std::unique_ptr<llvm::MemoryBuffer> ObjBuf;
       LUTHIER_REPORT_FATAL_ON_ERROR(
           this->runInstrumentationPipelineForDispatch(*KD).moveInto(ObjBuf));
       LUTHIER_REPORT_FATAL_ON_ERROR(
           this->loadInstrumented(std::move(ObjBuf), KD, 0).takeError());
-      auto Retry = this->overrideWithInstrumented(*DispatchPacket, Queue, 0);
-      LUTHIER_REPORT_FATAL_ON_ERROR(Retry.takeError());
-      KernargBuf = std::move(*Retry);
-    } else {
-      KernargBuf = std::move(*FirstTry);
     }
-
-    constexpr auto Timeout =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::seconds{300})
-            .count();
-    PacketWriter(DispatchPacket, 1);
-
-    const hsa_signal_value_t CurrentSignal =
-        Core.callFunction<&::CoreApiTable::hsa_signal_wait_relaxed_fn>(
-            DispatchPacket->completion_signal, HSA_SIGNAL_CONDITION_LT,
-            SignalValue, Timeout, HSA_WAIT_STATE_ACTIVE);
-    if (CurrentSignal >= SignalValue)
-      llvm::report_fatal_error("Wait timeout reached for dispatch signal.");
-
-    if (MustDestroySignalAfterLaunch) {
-      LUTHIER_REPORT_FATAL_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-          Core.callFunction<&::CoreApiTable::hsa_signal_destroy_fn>(
-              DispatchPacket->completion_signal),
-          "Failed to destroy the dispatch packet's completion signal."));
+    if (!InstrStack) {
+      llvm::Error StackErr = llvm::Error::success();
+      InstrStack = std::make_unique<luthier::InstrumentationStack>(
+          getCoreTable(), getAmdExtTable(), StackErr);
+      LUTHIER_REPORT_FATAL_ON_ERROR(std::move(StackErr));
     }
+    LUTHIER_REPORT_FATAL_ON_ERROR(this->launchInstrumented(
+        *DispatchPacket, Queue, PacketWriter, *InstrStack,
+        [](hsa_signal_t) { return llvm::Error::success(); }));
   }
 }
 
@@ -200,9 +159,6 @@ static void atToolFini(void *) {
   std::call_once(Once, []() {
     PrintfTestTool::destroyInstance();
     llvm::llvm_shutdown();
-    delete LoaderSnapshot;
-    delete AmdExtSnapshot;
-    delete CoreApiSnapshot;
     delete RocprofilerLib;
     luthier::finalizeStreams();
   });
@@ -225,21 +181,6 @@ static void atToolInit(void *) {
     RocprofilerLib =
         new luthier::DynamicLibrary(std::move(*RocprofilerLibOrErr));
 
-    CoreApiSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::CoreApiTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    AmdExtSnapshot =
-        new luthier::rocprofiler::HsaApiTableSnapshot<::AmdExtTable>(
-            *RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-    LoaderSnapshot = new luthier::rocprofiler::HsaExtensionTableSnapshot<
-        HSA_EXTENSION_AMD_LOADER>(*RocprofilerLib, Err);
-    if (Err)
-      llvm::report_fatal_error(std::move(Err));
-
     LLVMInitializeAMDGPUTarget();
     LLVMInitializeAMDGPUTargetInfo();
     LLVMInitializeAMDGPUTargetMC();
@@ -248,8 +189,11 @@ static void atToolInit(void *) {
     LLVMInitializeAMDGPUAsmPrinter();
     LLVMInitializeAMDGPUTargetMCA();
 
-    PrintfTestTool::createInstance(*RocprofilerLib, *CoreApiSnapshot,
-                                  *AmdExtSnapshot, *LoaderSnapshot, Err);
+    if (auto RegErr =
+            PrintfTestTool::registerRocprofilerCallbacks(*RocprofilerLib))
+      llvm::report_fatal_error(std::move(RegErr));
+
+    PrintfTestTool::createInstance(Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 
