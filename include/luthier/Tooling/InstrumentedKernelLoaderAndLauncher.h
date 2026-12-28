@@ -35,8 +35,8 @@
 ///
 /// \li \c HasAppKernargPrefix == \c true — the instrumented kernel expects the
 ///     original app kernarg address at bytes \c [0,8) and its COV5 hidden-arg
-///     block right after it: <tt>[ app_kernarg_ptr : 64 ][ hidden args ... ]</tt>.
-///     The app's own explicit args are still read through
+///     block right after it: <tt>[ app_kernarg_ptr : 64 ][ hidden args ...
+///     ]</tt>. The app's own explicit args are still read through
 ///     \c app_kernarg_ptr, so no bytes of them appear in the extended buffer
 ///     itself.
 ///
@@ -55,8 +55,8 @@
 /// \c ExtendedKernargBuffer handle. The caller MUST keep that handle alive
 /// until the dispatch completes; releasing early frees memory the device may
 /// still be reading. The typical pattern is to move the handle into the
-/// completion callback keyed on \c hsa_kernel_dispatch_packet_t::completion_signal
-/// and drop it there.
+/// completion callback keyed on
+/// \c hsa_kernel_dispatch_packet_t::completion_signal and drop it there.
 //===----------------------------------------------------------------------===//
 #ifndef LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
 #define LUTHIER_TOOLING_INSTRUMENTED_KERNEL_LOADER_AND_LAUNCHER_H
@@ -242,8 +242,7 @@ public:
   ///
   /// Passing an original KD through returns it unchanged, so callers that may
   /// hold either can normalize unconditionally.
-  const llvm::amdhsa::kernel_descriptor_t *
-  getOriginalKernelDescriptor(
+  const llvm::amdhsa::kernel_descriptor_t *getOriginalKernelDescriptor(
       const llvm::amdhsa::kernel_descriptor_t *InstrumentedKD);
 
   /// Resolve a device-global variable \p Name to its
@@ -316,10 +315,10 @@ protected:
   const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader;
 
   /// Reader/writer lock: \c lookupGlobalVariable takes the reader lock;
-  /// every cache mutation path takes the writer lock. \c overrideWithInstrumented
-  /// takes the writer lock because it allocates the extended kernarg buffer
-  /// out of an HSA kernarg region and needs a consistent view of the record
-  /// while it does so.
+  /// every cache mutation path takes the writer lock.
+  /// \c overrideWithInstrumented takes the writer lock because it allocates the
+  /// extended kernarg buffer out of an HSA kernarg region and needs a
+  /// consistent view of the record while it does so.
   mutable llvm::sys::RWMutex Mutex;
 
   /// Result of one managed-variable storage allocation. Captures everything
@@ -599,11 +598,9 @@ protected:
   ///
   /// \param MetadataDoc \p Obj 's already-parsed metadata document, which the
   /// hidden arguments are read out of.
-  llvm::Expected<std::optional<LoadedKernelInfo>>
-  findKernelIfPresent(const object::AMDGCNObjectFile &Obj,
-                      llvm::msgpack::Document &MetadataDoc,
-                      hsa_executable_t Exec, hsa_agent_t Agent,
-                      llvm::StringRef KernelName);
+  llvm::Expected<std::optional<LoadedKernelInfo>> findKernelIfPresent(
+      const object::AMDGCNObjectFile &Obj, llvm::msgpack::Document &MetadataDoc,
+      hsa_executable_t Exec, hsa_agent_t Agent, llvm::StringRef KernelName);
 
   /// The largest per-work-item private (scratch) segment size that can be
   /// dispatched on \p Agent, in bytes.
@@ -615,9 +612,8 @@ protected:
   /// work-item's private segment for its own use. This mirrors ROCclr's
   /// \c GetMaxStackSize, i.e. the ceiling HIP enforces on
   /// <tt>hipLimitStackSize</tt>.
-  static llvm::Expected<uint32_t>
-  getMaxPrivateSegmentSize(const hsa::ApiTableContainer<::CoreApiTable> &CoreApi,
-                           hsa_agent_t Agent);
+  static llvm::Expected<uint32_t> getMaxPrivateSegmentSize(
+      const hsa::ApiTableContainer<::CoreApiTable> &CoreApi, hsa_agent_t Agent);
 
   /// \returns \c true if \p Kernel declares a hidden argument of kind
   /// \p Kind, i.e. if the dispatch has to supply one.
@@ -645,11 +641,12 @@ protected:
   /// described by \p Packet on \p Queue, pointing each argument that needs a
   /// buffer at the matching member of \p Buffers. Each argument is written at
   /// the \c .offset / \c .size its metadata declares.
-  static llvm::Error writeHiddenKernelArguments(
-      llvm::MutableArrayRef<uint8_t> Kernarg,
-      llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
-      const hsa_kernel_dispatch_packet_t &Packet, const hsa_queue_t &Queue,
-      const HiddenArgBufferAddresses &Buffers);
+  static llvm::Error
+  writeHiddenKernelArguments(llvm::MutableArrayRef<uint8_t> Kernarg,
+                             llvm::ArrayRef<HiddenArgInfo> HiddenArgs,
+                             const hsa_kernel_dispatch_packet_t &Packet,
+                             const hsa_queue_t &Queue,
+                             const HiddenArgBufferAddresses &Buffers);
 
   /// Populate the extended kernarg buffer \p Kernarg per
   /// \ref extended_kernarg_abi "Extended kernarg buffer ABI": prefix
@@ -710,9 +707,8 @@ protected:
   /// structure and the completion action — are allocated for this dispatch
   /// and released with it. A declared \c hidden_printf_buffer is drained onto
   /// the host's \c stdout / \c stderr once the dispatch completes.
-  llvm::Error
-  launchSingleWorkItemKernelAndWait(const InstrumentedRecord &Rec,
-                                    const LoadedKernelInfo &Kernel);
+  llvm::Error launchSingleWorkItemKernelAndWait(const InstrumentedRecord &Rec,
+                                                const LoadedKernelInfo &Kernel);
 
   /// Free an extended kernarg buffer previously handed out by
   /// \c overrideWithInstrumented. \p Ptr must have been allocated from an
@@ -827,8 +823,8 @@ public:
     return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
         template registerWrapperInstallation<
             rocprofiler::HsaFunctionWrapperSpec<
-                hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
-                &hsaExecutableDestroyWrapper>>(RocprofilerLib);
+                hsa_executable_destroy, UnderlyingHsaExecutableDestroyFn,
+                hsaExecutableDestroyWrapper>>(RocprofilerLib);
   }
 
   InstrumentedKernelLoaderAndLauncherTrait(

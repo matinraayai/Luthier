@@ -202,13 +202,13 @@ public:
     return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
         template registerWrapperInstallation<
             rocprofiler::HsaFunctionWrapperSpec<hsa_queue_create,
-                                                &UnderlyingHsaQueueCreateFn,
-                                                &hsaQueueCreateWrapper>
+                                                UnderlyingHsaQueueCreateFn,
+                                                hsaQueueCreateWrapper>
 #if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
             ,
             rocprofiler::HsaFunctionWrapperSpec<hsa_amd_queue_create,
-                                                &UnderlyingHsaAmdQueueCreateFn,
-                                                &hsaAmdQueueCreateWrapper>
+                                                UnderlyingHsaAmdQueueCreateFn,
+                                                hsaAmdQueueCreateWrapper>
 #endif
             >(RocprofilerLib);
   }

@@ -89,7 +89,6 @@ private:
   inline static decltype(hsa_executable_destroy)
       *UnderlyingHsaExecutableDestroyFn{};
 
-
   static hsa_status_t hsaExecutableLoadAgentCodeObjectWrapper(
       hsa_executable_t Executable, hsa_agent_t Agent,
       hsa_code_object_reader_t CodeObjectReader, const char *Options,
@@ -113,9 +112,9 @@ private:
       auto &COC = static_cast<LoadedCodeObjectCacheTrait<Derived> &>(Self);
 
       llvm::ArrayRef<uint8_t> StorageMemory;
-      LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetStorageMemory(
-                                        COC.VenLoaderSnapshot, LCO)
-                                        .moveInto(StorageMemory));
+      LUTHIER_REPORT_FATAL_ON_ERROR(
+          hsa::loadedCodeObjectGetStorageMemory(COC.VenLoaderSnapshot, LCO)
+              .moveInto(StorageMemory));
 
       /// Guard the copy against the host's storage buffer being unmapped
       /// underneath us — see \c LoadedCodeObjectCache.cpp for the same pattern
@@ -142,9 +141,9 @@ private:
       LUTHIER_REPORT_FATAL_ON_ERROR(ParsedElfOrErr.takeError());
 
       llvm::ArrayRef<uint8_t> LoadedMemory;
-      LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetLoadedMemory(
-                                        COC.VenLoaderSnapshot, LCO)
-                                        .moveInto(LoadedMemory));
+      LUTHIER_REPORT_FATAL_ON_ERROR(
+          hsa::loadedCodeObjectGetLoadedMemory(COC.VenLoaderSnapshot, LCO)
+              .moveInto(LoadedMemory));
 
       std::lock_guard Lock(COC.CacheMutex);
       COC.LCOCache.insert({LCO, LCOCacheEntry{std::move(StorageCopy),
@@ -170,9 +169,9 @@ private:
         COC.LCOCache.erase(LCO);
 
         llvm::ArrayRef<uint8_t> LoadedMemory;
-        LUTHIER_REPORT_FATAL_ON_ERROR(hsa::loadedCodeObjectGetLoadedMemory(
-                                          COC.VenLoaderSnapshot, LCO)
-                                          .moveInto(LoadedMemory));
+        LUTHIER_REPORT_FATAL_ON_ERROR(
+            hsa::loadedCodeObjectGetLoadedMemory(COC.VenLoaderSnapshot, LCO)
+                .moveInto(LoadedMemory));
         COC.LoadedBaseToLCOMap.erase(LoadedMemory.data());
       }
     });
@@ -193,11 +192,11 @@ public:
         template registerWrapperInstallation<
             rocprofiler::HsaFunctionWrapperSpec<
                 hsa_executable_load_agent_code_object,
-                &UnderlyingHsaExecutableLoadAgentCodeObjectFn,
-                &hsaExecutableLoadAgentCodeObjectWrapper>,
+                UnderlyingHsaExecutableLoadAgentCodeObjectFn,
+                hsaExecutableLoadAgentCodeObjectWrapper>,
             rocprofiler::HsaFunctionWrapperSpec<
-                hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
-                &hsaExecutableDestroyWrapper>>(RocprofilerLib);
+                hsa_executable_destroy, UnderlyingHsaExecutableDestroyFn,
+                hsaExecutableDestroyWrapper>>(RocprofilerLib);
   }
 
   LoadedCodeObjectCacheTrait(

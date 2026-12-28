@@ -32,16 +32,16 @@ namespace luthier::rocprofiler {
 /// \brief Specifies a single wrapper to install inside the HSA API table
 /// \tparam HsaFuncV the HSA function to wrap (e.g. \c hsa_init); must have
 /// an \c hsa::ApiInfo specialization
-/// \tparam StoreV pointer to the variable where the original function entry
+/// \tparam StoreV reference to the variable where the original function entry
 /// will be saved before it is overwritten (i.e. the \b wrapped function or the
 /// \b underlying)
-/// \tparam WrapperV the wrapper function pointer to install in place of the
-/// original entry (i.e., the \b wrapper function)
-template <auto HsaFuncV, auto *StoreV, auto WrapperV>
+/// \tparam WrapperV reference to the wrapper function to install in place of
+/// the original entry (i.e., the \b wrapper function)
+template <auto HsaFuncV, auto &StoreV, auto &WrapperV>
 struct HsaFunctionWrapperSpec {
   static constexpr auto HsaFunc = HsaFuncV;
-  static constexpr auto *Underlying = StoreV;
-  static constexpr auto Wrapper = WrapperV;
+  static constexpr auto &Underlying = StoreV;
+  static constexpr auto &Wrapper = WrapperV;
 };
 
 /// \brief a \c Singleton CRTP trait, allowing the \c Derived to request
@@ -57,13 +57,13 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
   /// inside the \p Table
   /// \tparam FuncEntry pointer-to-member accessor selecting the function entry
   /// inside \p Table to wrap
-  /// \tparam UnderlyingStoreLocation pointer to where the original function
+  /// \tparam UnderlyingStoreLocation reference to where the original function
   /// entry will be saved before it is overwritten
-  /// \tparam WrapperFunc the wrapper function pointer to install in place of
-  /// the original entry
+  /// \tparam WrapperFunc reference to the wrapper function to install in place
+  /// of the original entry
   /// \param Table the root \c ::HsaApiTable
   /// \note \p FuncEntry must have an \c hsa::ApiInfo specialization
-  template <auto FuncEntry, auto *UnderlyingStoreLocation, auto WrapperFunc>
+  template <auto FuncEntry, auto &UnderlyingStoreLocation, auto &WrapperFunc>
   static void installWrapperEntry(::HsaApiTable &Table) {
     /// Determine the HSA subtable type the \c FuncEntry belongs to
     using HsaApiTableType = hsa::ApiInfo<FuncEntry>::ApiTable;
@@ -83,8 +83,8 @@ template <typename Derived> class HsaApiTableWrapperInstallerTrait {
       return;
 
     if (hsa::apiTableHasEntry<FuncEntry>(*SubTable)) {
-      *UnderlyingStoreLocation = SubTable->*FuncEntry;
-      SubTable->*FuncEntry = WrapperFunc;
+      UnderlyingStoreLocation = SubTable->*FuncEntry;
+      SubTable->*FuncEntry = &WrapperFunc;
     }
   }
 
@@ -122,9 +122,9 @@ public:
 };
 
 template <typename Derived>
-llvm::Error HsaApiTableWrapperInstallerTrait<Derived>::
-    validateHsaApiTableRegistrationArgs(rocprofiler_intercept_table_t Type,
-                                        void **Tables, uint64_t NumTables) {
+llvm::Error
+HsaApiTableWrapperInstallerTrait<Derived>::validateHsaApiTableRegistrationArgs(
+    rocprofiler_intercept_table_t Type, void **Tables, uint64_t NumTables) {
   if (NumTables != 1) {
     return LUTHIER_MAKE_ROCPROFILER_ERROR(
         llvm::formatv("Expected rocprofiler to register 1 API table, "
