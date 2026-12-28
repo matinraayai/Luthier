@@ -75,10 +75,6 @@ namespace luthier {
 template <typename Derived>
 class Tool
     : public Singleton<Derived>,
-      /// The snapshot traits must come before any trait that installs
-      /// wrappers, so that their callbacks are registered with
-      /// rocprofiler-sdk (and therefore invoked) before the wrappers are
-      /// installed into the live HSA API table
       public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::CoreApiTable>,
       public rocprofiler::HsaApiTableSnapshotTrait<Derived, ::AmdExtTable>,
       public rocprofiler::HsaExtensionTableSnapshotTrait<
@@ -106,23 +102,46 @@ public:
     return AmdExtSnapshotTrait::getSnapshot();
   }
 
-  Tool(typename Singleton<Derived>::CreationKey,
-       const DynamicLibrary &RocprofilerLib, llvm::Error &Err)
-      : Singleton<Derived>(), CoreSnapshotTrait(RocprofilerLib, Err),
-        AmdExtSnapshotTrait(RocprofilerLib, Err),
-        LoaderSnapshotTrait(RocprofilerLib, Err),
-        rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>(RocprofilerLib),
-        LoadedCodeObjectCacheTrait<Derived>(
-            getCoreTable(), LoaderSnapshotTrait::getSnapshot(), Err),
+  /// Registers the rocprofiler-sdk callbacks of all the traits of the tool
+  /// \details The snapshot callbacks are registered before any wrapper
+  /// installation callback, so that they are invoked by rocprofiler-sdk
+  /// before the wrappers are installed into the live HSA API table
+  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    if (auto Err = CoreSnapshotTrait::requestSnapshot(RocprofilerLib))
+      return Err;
+    if (auto Err = AmdExtSnapshotTrait::requestSnapshot(RocprofilerLib))
+      return Err;
+    if (auto Err = LoaderSnapshotTrait::requestSnapshot(RocprofilerLib))
+      return Err;
+    if (auto Err = LoadedCodeObjectCacheTrait<
+            Derived>::registerRocprofilerCallbacks(RocprofilerLib))
+      return Err;
+    if (auto Err = InstrumentedKernelLoaderAndLauncherTrait<
+            Derived>::registerRocprofilerCallbacks(RocprofilerLib))
+      return Err;
+    return PacketMonitorTrait<Derived>::registerRocprofilerCallbacks(
+        RocprofilerLib);
+  }
+
+  Tool(typename Singleton<Derived>::CreationKey, llvm::Error &Err)
+      : Singleton<Derived>(),
+        LoadedCodeObjectCacheTrait<Derived>(getCoreTable(),
+                                            LoaderSnapshotTrait::getSnapshot()),
         ToolDeviceCodeOffloadParserTrait<Derived>(Err),
         InstrumentedKernelLoaderAndLauncherTrait<Derived>(
             getCoreTable(), getAmdExtTable(),
-            LoaderSnapshotTrait::getSnapshot(), Err),
+            LoaderSnapshotTrait::getSnapshot()),
         InstrumentationPipelineTrait<Derived>(
             getCoreTable(), getAmdExtTable(),
             LoaderSnapshotTrait::getSnapshot()),
         PacketMonitorTrait<Derived>(getCoreTable(), getAmdExtTable(),
-                                    LoaderSnapshotTrait::getSnapshot(), Err) {}
+                                    LoaderSnapshotTrait::getSnapshot()) {}
 
   /// Convenience overload that takes a HIP host-shadow handle (the
   /// pointer used by HIP to reference a \c __device__ function from the

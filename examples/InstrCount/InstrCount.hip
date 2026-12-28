@@ -513,7 +513,11 @@ static void atToolInit(void *) {
     LLVMInitializeAMDGPUAsmPrinter();
     LLVMInitializeAMDGPUTargetMCA();
 
-    InstrCountTool::createInstance(*RocprofilerLib, Err);
+    if (auto RegErr =
+            InstrCountTool::registerRocprofilerCallbacks(*RocprofilerLib))
+      llvm::report_fatal_error(std::move(RegErr));
+
+    InstrCountTool::createInstance(Err);
     if (Err)
       llvm::report_fatal_error(std::move(Err));
 

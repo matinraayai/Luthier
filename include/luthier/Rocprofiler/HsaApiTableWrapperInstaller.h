@@ -51,9 +51,6 @@ struct HsaFunctionWrapperSpec {
 /// to avoid any potential lifetime complications
 template <typename Derived> class HsaApiTableWrapperInstallerTrait {
 
-  /// The rocprofiler-sdk library used to request the registration callback
-  const DynamicLibrary &RocprofilerLib;
-
   static llvm::Error
   validateHsaApiTableRegistrationArgs(rocprofiler_intercept_table_t Type,
                                       void **Tables, uint64_t NumTables);
@@ -107,11 +104,14 @@ public:
   /// \c HsaFunctionWrapperSpec list \c WrapperSpecs every time the HSA API
   /// table is registered and \c Derived is initialized
   /// \note Must only be called during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering the callback with rocprofiler-sdk
   /// \see rocprofiler_at_intercept_table_registration
   /// \return \c llvm::Error indicating whether the callback was registered
   /// successfully or not
   template <typename... WrapperSpecs>
-  llvm::Error registerWrapperInstallation() {
+  static llvm::Error
+  registerWrapperInstallation(const DynamicLibrary &RocprofilerLib) {
     return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
             .callFunction<rocprofiler_at_intercept_table_registration>(
@@ -120,13 +120,6 @@ public:
         "Failed to request a callback for the HSA API table initialization "
         "from rocprofiler-sdk");
   }
-
-  /// Constructor
-  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
-  /// used for registering callbacks with rocprofiler-sdk
-  explicit HsaApiTableWrapperInstallerTrait(
-      const DynamicLibrary &RocprofilerLib)
-      : RocprofilerLib(RocprofilerLib) {};
 
   virtual ~HsaApiTableWrapperInstallerTrait() = default;
 };

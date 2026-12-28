@@ -816,19 +816,27 @@ private:
   }
 
 public:
-  InstrumentedKernelLoaderAndLauncherTrait(
-    hsa::ApiTableContainer<::CoreApiTable> CoreApi,
-    hsa::ApiTableContainer<::AmdExtTable> AmdExt,
-    const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType &Loader,
-      llvm::Error &Err)
-      : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {
-    llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)
-              ->template registerWrapperInstallation<
-                rocprofiler::HsaFunctionWrapperSpec<
-                    hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
-                    &hsaExecutableDestroyWrapper>>();
+  /// Registers the rocprofiler-sdk callbacks required by this trait
+  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
+        template registerWrapperInstallation<
+            rocprofiler::HsaFunctionWrapperSpec<
+                hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
+                &hsaExecutableDestroyWrapper>>(RocprofilerLib);
   }
+
+  InstrumentedKernelLoaderAndLauncherTrait(
+      hsa::ApiTableContainer<::CoreApiTable> CoreApi,
+      hsa::ApiTableContainer<::AmdExtTable> AmdExt,
+      const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
+          &Loader)
+      : InstrumentedKernelLoaderAndLauncher(CoreApi, AmdExt, Loader) {}
 
   ~InstrumentedKernelLoaderAndLauncherTrait() = default;
 

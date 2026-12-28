@@ -64,22 +64,20 @@ public:
     return hsa::ApiTableContainer<HsaApiTableType>(Snapshot);
   }
 
-  /// Constructor; Requests rocprofiler-sdk to capture the snapshot once the
-  /// HSA API table is registered
+  /// Requests rocprofiler-sdk to capture the snapshot once the HSA API table
+  /// is registered and \c Derived is initialized
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
-  /// used for registering callbacks with rocprofiler-sdk
-  /// \param Err an external \c llvm::Error that will hold any errors
-  /// encountered by the constructor
+  /// used for registering the callback with rocprofiler-sdk
   /// \see rocprofiler_at_intercept_table_registration
-  HsaApiTableSnapshotTrait(const DynamicLibrary &RocprofilerLib,
-                           llvm::Error &Err) {
-    llvm::ErrorAsOutParameter EAO(Err);
+  /// \return \c llvm::Error indicating whether the callback was registered
+  /// successfully or not
+  static llvm::Error requestSnapshot(const DynamicLibrary &RocprofilerLib) {
     /// Populate the correct API table version for the HSA copy table routine
     Snapshot.version.major_id = hsa::ApiTableInfo<HsaApiTableType>::MajorVer;
     Snapshot.version.step_id = hsa::ApiTableInfo<HsaApiTableType>::StepVer;
     Snapshot.version.minor_id = hsa::ApiTableInfo<HsaApiTableType>::MinorVer;
-    Err = LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
+    return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
             .callFunction<rocprofiler_at_intercept_table_registration>(
                 hsaApiTableSnapshotCallback, ROCPROFILER_HSA_TABLE, nullptr),
@@ -204,18 +202,16 @@ public:
   /// \return the captured extension table snapshot
   static const ExtensionApiTableType &getSnapshot() { return Snapshot; }
 
-  /// Constructor; Requests rocprofiler-sdk to request the snapshot from HSA
-  /// once the HSA API table is registered
+  /// Requests rocprofiler-sdk to request the snapshot from HSA once the HSA
+  /// API table is registered and \c Derived is initialized
   /// \note Must only be invoked during rocprofiler-sdk's configuration stage
   /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
-  /// used for registering callbacks with rocprofiler-sdk
-  /// \param Err an external \c llvm::Error that will hold any errors
-  /// encountered by the constructor
+  /// used for registering the callback with rocprofiler-sdk
   /// \see rocprofiler_at_intercept_table_registration
-  HsaExtensionTableSnapshotTrait(const DynamicLibrary &RocprofilerLib,
-                                 llvm::Error &Err) {
-    llvm::ErrorAsOutParameter EAO(Err);
-    Err = LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
+  /// \return \c llvm::Error indicating whether the callback was registered
+  /// successfully or not
+  static llvm::Error requestSnapshot(const DynamicLibrary &RocprofilerLib) {
+    return LUTHIER_ROCPROFILER_CALL_ERROR_CHECK(
         RocprofilerLib
             .callFunction<rocprofiler_at_intercept_table_registration>(
                 hsaExtensionTableSnapshotCallback, ROCPROFILER_HSA_TABLE,

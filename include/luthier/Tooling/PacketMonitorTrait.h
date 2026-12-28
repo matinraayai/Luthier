@@ -191,27 +191,34 @@ private:
   }
 
 public:
+  /// Registers the rocprofiler-sdk callbacks required by this trait
+  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
+        template registerWrapperInstallation<
+            rocprofiler::HsaFunctionWrapperSpec<hsa_queue_create,
+                                                &UnderlyingHsaQueueCreateFn,
+                                                &hsaQueueCreateWrapper>
+#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
+            ,
+            rocprofiler::HsaFunctionWrapperSpec<hsa_amd_queue_create,
+                                                &UnderlyingHsaAmdQueueCreateFn,
+                                                &hsaAmdQueueCreateWrapper>
+#endif
+            >(RocprofilerLib);
+  }
+
   PacketMonitorTrait(
       hsa::ApiTableContainer<::CoreApiTable> CoreTable,
       hsa::ApiTableContainer<::AmdExtTable> AmdExtTable,
       const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
-          &Loader,
-      llvm::Error &Err)
-      : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {
-    llvm::ErrorAsOutParameter EAO(Err);
-    Err = static_cast<Derived *>(this)
-              ->template registerWrapperInstallation<
-                  rocprofiler::HsaFunctionWrapperSpec<
-                      hsa_queue_create, &UnderlyingHsaQueueCreateFn,
-                      &hsaQueueCreateWrapper>
-#if HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
-                  ,
-                  rocprofiler::HsaFunctionWrapperSpec<
-                      hsa_amd_queue_create, &UnderlyingHsaAmdQueueCreateFn,
-                      &hsaAmdQueueCreateWrapper>
-#endif
-                  >();
-  }
+          &Loader)
+      : CoreTable(CoreTable), AmdExtTable(AmdExtTable), Loader(Loader) {}
 
   ~PacketMonitorTrait() = default;
 

@@ -181,24 +181,30 @@ private:
   }
 
 public:
+  /// Registers the rocprofiler-sdk callbacks required by this trait
+  /// \note Must only be invoked during rocprofiler-sdk's configuration stage
+  /// \param RocprofilerLib the rocprofiler-sdk \c DynamicLibrary instance
+  /// used for registering callbacks with rocprofiler-sdk
+  /// \return \c llvm::Error indicating whether the callbacks were registered
+  /// successfully or not
+  static llvm::Error
+  registerRocprofilerCallbacks(const DynamicLibrary &RocprofilerLib) {
+    return rocprofiler::HsaApiTableWrapperInstallerTrait<Derived>::
+        template registerWrapperInstallation<
+            rocprofiler::HsaFunctionWrapperSpec<
+                hsa_executable_load_agent_code_object,
+                &UnderlyingHsaExecutableLoadAgentCodeObjectFn,
+                &hsaExecutableLoadAgentCodeObjectWrapper>,
+            rocprofiler::HsaFunctionWrapperSpec<
+                hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
+                &hsaExecutableDestroyWrapper>>(RocprofilerLib);
+  }
+
   LoadedCodeObjectCacheTrait(
       hsa::ApiTableContainer<::CoreApiTable> CoreApi,
       const hsa::ExtensionApiTableInfo<HSA_EXTENSION_AMD_LOADER>::TableType
-          &VenLoader,
-      llvm::Error &Err)
-      : LoadedCodeObjectCache(std::move(CoreApi), VenLoader) {
-    llvm::ErrorAsOutParameter EAO(Err);
-
-    Err = static_cast<Derived &>(*this)
-              .template registerWrapperInstallation<
-                  rocprofiler::HsaFunctionWrapperSpec<
-                      hsa_executable_load_agent_code_object,
-                      &UnderlyingHsaExecutableLoadAgentCodeObjectFn,
-                      &hsaExecutableLoadAgentCodeObjectWrapper>,
-                  rocprofiler::HsaFunctionWrapperSpec<
-                      hsa_executable_destroy, &UnderlyingHsaExecutableDestroyFn,
-                      &hsaExecutableDestroyWrapper>>();
-  }
+          &VenLoader)
+      : LoadedCodeObjectCache(std::move(CoreApi), VenLoader) {}
 
   ~LoadedCodeObjectCacheTrait() = default;
 
