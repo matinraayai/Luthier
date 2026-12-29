@@ -312,7 +312,7 @@ DebugInfoDiscoveryPass::run(llvm::Module &TargetModule,
         llvm::symbolize::FileLineInfoKind::AbsoluteFilePath,
         llvm::symbolize::FunctionNameKind::LinkageName);
 
-    // Iterate over all Traced Instructions
+    // Iterate over all Trace Instructions
     for (llvm::MachineBasicBlock &MBB : MF) {
       for (llvm::MachineInstr &MI : MBB) {
 
