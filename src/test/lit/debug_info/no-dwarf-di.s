@@ -1,7 +1,7 @@
 // RUN: llvm-mc --triple amdgcn-amd-amdhsa -mcpu=gfx908 -filetype=obj %s -o %t.o && \
 // RUN: ld.lld -shared -o %t %t.o && \
 // RUN: luthier-llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx908 \
-// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-populate-debug-info,print-mir-prepare,function(machine-function(print)))' \
+// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-debug-info-discovery,print-mir-prepare,function(machine-function(print)))' \
 // RUN:   -code-object-paths=%t \
 // RUN:   -initial-entrypoint=0:_Z5scalePffi.kd \
 // RUN:   -initial-execution-point=0:_Z5scalePffi.kd \
@@ -13,7 +13,7 @@
 //
 // RUN: cat %t.ir %t.mir | FileCheck %s
 
-// Tests that DebugInfoPass skips a code object that has no DWARF compile
+// Tests that DebugInfoDiscoveryPass skips a code object that has no DWARF compile
 // units, and does not crash.
 // llvm-mc runs without -g.
 //

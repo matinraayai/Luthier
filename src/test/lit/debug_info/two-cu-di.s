@@ -3,14 +3,14 @@
 // RUN: llvm-mc -g --triple amdgcn-amd-amdhsa -mcpu=gfx908 -filetype=obj %t/callee.s -o %t/callee.o
 // RUN: ld.lld -shared -o %t/co %t/kernel.o %t/callee.o
 // RUN: luthier-llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx908 \
-// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-populate-debug-info,print-mir-prepare,function(machine-function(print)))' \
+// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-debug-info-discovery,print-mir-prepare,function(machine-function(print)))' \
 // RUN:   -code-object-paths=%t/co \
 // RUN:   -initial-entrypoint=0:_Z11scaleKernelPffi.kd \
 // RUN:   -initial-execution-point=0:_Z11scaleKernelPffi.kd \
 // RUN:   -o /dev/null > %t.ir 2> %t.mir
 // RUN: cat %t.ir %t.mir | FileCheck %s
 
-// Tests that DebugInfoPass builds one DICompileUnit for each DWARF compile
+// Tests that DebugInfoDiscoveryPass builds one DICompileUnit for each DWARF compile
 // unit in a code object, with a separate DIBuilder for each one, and that each
 // DISubprogram points to the unit it came from. The code object links two
 // translation units: the kernel and the function that it calls.

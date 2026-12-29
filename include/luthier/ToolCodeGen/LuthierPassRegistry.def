@@ -35,7 +35,7 @@
 #endif
 MODULE_PASS("luthier-process-intrinsics-at-ir-level",
             ProcessIntrinsicsAtIRLevelPass())
-MODULE_PASS("luthier-populate-debug-info", DebugInfoPass())
+MODULE_PASS("luthier-debug-info-discovery", DebugInfoDiscoveryPass())
 MODULE_PASS("luthier-print-debug-info", DebugInfoPrinterPass(llvm::outs()))
 #undef MODULE_PASS
 

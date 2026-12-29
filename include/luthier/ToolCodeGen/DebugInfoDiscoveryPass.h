@@ -1,4 +1,4 @@
-//===-- DebugInfoPass.h -------------------------------------------*-C++-*-===//
+//===-- DebugInfoDiscoveryPass.h ----------------------------------*-C++-*-===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,17 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-#ifndef LUTHIER_TOOL_CODE_GEN_DEBUG_INFO_PASS_H
-#define LUTHIER_TOOL_CODE_GEN_DEBUG_INFO_PASS_H
+#ifndef LUTHIER_TOOL_CODE_GEN_DEBUG_INFO_DISCOVERY_PASS_H
+#define LUTHIER_TOOL_CODE_GEN_DEBUG_INFO_DISCOVERY_PASS_H
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace luthier {
 
-class DebugInfoPass : public llvm::RequiredPassInfoMixin<DebugInfoPass> {
+class DebugInfoDiscoveryPass
+    : public llvm::RequiredPassInfoMixin<DebugInfoDiscoveryPass> {
 public:
-  DebugInfoPass() = default;
+  DebugInfoDiscoveryPass() = default;
 
   llvm::PreservedAnalyses run(llvm::Module &TargetModule,
                               llvm::ModuleAnalysisManager &MAM);

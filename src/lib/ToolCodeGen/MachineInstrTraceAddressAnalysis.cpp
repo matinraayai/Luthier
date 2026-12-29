@@ -1,5 +1,4 @@
 #include "luthier/ToolCodeGen/MachineInstrTraceAddressAnalysis.h"
-#include "luthier/ToolCodeGen/DebugInfoPass.h"
 #include "luthier/ToolCodeGen/MemoryAllocationAccessor.h"
 #include "luthier/ToolCodeGen/TargetMachineInstrMDNode.h"
 #include "llvm/CodeGen/MachineFunction.h"

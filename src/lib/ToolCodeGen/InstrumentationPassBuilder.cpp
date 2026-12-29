@@ -22,7 +22,7 @@
 #include "luthier/ToolCodeGen/InstrumentationPassBuilder.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/ToolCodeGen/CodeDiscoveryPass.h"
-#include "luthier/ToolCodeGen/DebugInfoPass.h"
+#include "luthier/ToolCodeGen/DebugInfoDiscoveryPass.h"
 #include "luthier/ToolCodeGen/IPPredicatedCFG.h"
 #include "luthier/ToolCodeGen/IPPredicatedLivenessPass.h"
 #include "luthier/ToolCodeGen/InjectedPayloadAndInstPointAnalysis.h"
@@ -1481,7 +1481,7 @@ Error InstrumentationPassBuilder::buildInstrumentationPipeline(
   /// Add the code discovery pass
   PPM.addPass(CodeDiscoveryPass());
   /// Add the debug info pass
-  addTargetModulePass(PPM, DebugInfoPass());
+  addTargetModulePass(PPM, DebugInfoDiscoveryPass());
 
   // Debug aid: dump the IP predicated CFG + predicated liveness for the
   // freshly lifted target module, before RebaseAppScratchAccessesPass and

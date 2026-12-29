@@ -1,4 +1,4 @@
-//===-- DebugInfoPass.cpp -------------------------------------------------===//
+//===-- DebugInfoDiscoveryPass.cpp ----------------------------------------===//
 // Copyright @ Northeastern University Computer Architecture Lab
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,14 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //===----------------------------------------------------------------------===//
-#include "luthier/ToolCodeGen/DebugInfoPass.h"
+#include "luthier/ToolCodeGen/DebugInfoDiscoveryPass.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/LLVM/streams.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
 #include "luthier/ToolCodeGen/MachineInstrTraceAddressAnalysis.h"
 #include "luthier/ToolCodeGen/MemoryAllocationAccessor.h"
-#include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/TargetMachineInstrMDNode.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -50,12 +49,13 @@
 #include <llvm/CodeGen/MachineFunctionAnalysis.h>
 #include <unordered_set>
 
-#define DEBUG_TYPE "luthier-populate-debug-info"
+#define DEBUG_TYPE "luthier-debug-info-discovery"
 
 namespace luthier {
 
-llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
-                                           llvm::ModuleAnalysisManager &MAM) {
+llvm::PreservedAnalyses
+DebugInfoDiscoveryPass::run(llvm::Module &TargetModule,
+                            llvm::ModuleAnalysisManager &MAM) {
   llvm::LLVMContext &Ctx = TargetModule.getContext();
 
   const MemoryAllocationAccessor &SegAccessor =
@@ -83,8 +83,8 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
   for (llvm::Function &F : TargetModule) {
     auto EntryPoint = getFunctionEntryPoint(F);
     if (!EntryPoint) {
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] No entry point for function "
+      LLVM_DEBUG(
+          dbgs() << "[DebugInfoDiscoveryPass] No entry point for function "
                  << F.getName() << "\n");
       continue;
     }
@@ -100,9 +100,9 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
     // Retrieve the code object
     const auto *CodeObject = AllocationOrErr->getAllocationCodeObject();
     if (!CodeObject) {
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] No CodeObject for function " << F.getName()
-                 << "\n");
+      LLVM_DEBUG(
+          dbgs() << "[DebugInfoDiscoveryPass] No CodeObject for function "
+                 << F.getName() << "\n");
       continue;
     }
 
@@ -115,15 +115,15 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
 
     // Eagerly populate all subprogram DIEs in a new CodeObject
     if (CodeObjectToDWARFCtx.find(CodeObject) == CodeObjectToDWARFCtx.end()) {
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] Creating DWARFContext for CodeObject\n");
+      LLVM_DEBUG(
+          dbgs()
+          << "[DebugInfoDiscoveryPass] Creating DWARFContext for CodeObject\n");
       CodeObjectToDWARFCtx[CodeObject] =
           llvm::DWARFContext::create(*CodeObject);
 
       if (CodeObjectToDWARFCtx.at(CodeObject)->getNumCompileUnits() == 0) {
-        LLVM_DEBUG(
-            dbgs()
-            << "[DebugInfoPass] Skipping CodeObject with no CompileUnits\n");
+        LLVM_DEBUG(dbgs() << "[DebugInfoDiscoveryPass] Skipping CodeObject "
+                             "with no CompileUnits\n");
         continue;
       }
 
@@ -136,8 +136,8 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
             CU->getUnitDIE().getName(llvm::DINameKind::ShortName);
         llvm::StringRef CUDir = CU->getCompilationDir();
 
-        LLVM_DEBUG(dbgs() << "[DebugInfoPass] Creating DICompileUnit '"
-                                   << CUName << "' in dir '" << CUDir << "'\n");
+        LLVM_DEBUG(dbgs() << "[DebugInfoDiscoveryPass] Creating DICompileUnit '"
+                          << CUName << "' in dir '" << CUDir << "'\n");
 
         llvm::DIFile *CUFile = DIB.createFile(CUName, CUDir);
 
@@ -166,9 +166,10 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
             }
 
             if (Die.find(llvm::dwarf::DW_AT_declaration)) {
-              LLVM_DEBUG(dbgs()
-                         << "[DebugInfoPass] Skipping Function Declaration "
-                         << FunctionName << "\n");
+              LLVM_DEBUG(
+                  dbgs()
+                  << "[DebugInfoDiscoveryPass] Skipping Function Declaration "
+                  << FunctionName << "\n");
               continue;
             }
 
@@ -199,7 +200,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
 
             if (CodeObjectLinkageNameToDISP[CodeObject].lookup(FunctionName)) {
               LLVM_DEBUG(dbgs()
-                         << "[DebugInfoPass] Function " << FunctionName
+                         << "[DebugInfoDiscoveryPass] Function " << FunctionName
                          << " will overwrite a cached DISubprogram entry\n");
             }
 
@@ -209,7 +210,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
             CodeObjectDIEOffsetToDISP[CodeObject][Die.getOffset()] = DISP;
 
             LLVM_DEBUG(dbgs()
-                       << "[DebugInfoPass] Subprogram DIE: short='"
+                       << "[DebugInfoDiscoveryPass] Subprogram DIE: short='"
                        << ShortNameRef << "' linkage='" << LinkageNameRef
                        << "' line=" << LineNumber << " source_file='"
                        << UnitFile->getFilename() << "'\n");
@@ -236,10 +237,9 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
     FunctionDie = EntryFunctionDie.FunctionDIE;
 
     if (!FunctionDie) {
-      LLVM_DEBUG(
-          dbgs() << llvm::formatv(
-              "[DebugInfoPass] No DWARFDie exists for function at offset {0:x}",
-              EntryPointOffset));
+      LLVM_DEBUG(dbgs() << llvm::formatv("[DebugInfoDiscoveryPass] No DWARFDie "
+                                         "exists for function at offset {0:x}",
+                                         EntryPointOffset));
       continue;
     }
 
@@ -251,8 +251,8 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
     FuncDISP = CodeObjectDIEOffsetToDISP[CodeObject].lookup(FunctionDieOffset);
 
     if (!FuncDISP) {
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] No matching DISubprogram for "
+      LLVM_DEBUG(
+          dbgs() << "[DebugInfoDiscoveryPass] No matching DISubprogram for "
                  << FunctionDie.getName(llvm::DINameKind::LinkageName) << "\n");
 
       continue;
@@ -267,14 +267,14 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
       llvm::TempDISubprogram TempDISP = FuncDISP->clone();
       TempDISP->replaceLinkageName(llvm::MDString::get(Ctx, F.getName()));
       FuncDISP = llvm::MDNode::replaceWithDistinct(std::move(TempDISP));
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] DISubprogram duplicated for "
+      LLVM_DEBUG(
+          dbgs() << "[DebugInfoDiscoveryPass] DISubprogram duplicated for "
                  << F.getName() << "\n");
     }
 
     if (!DISPSet.insert(FuncDISP).second) {
-      LLVM_DEBUG(dbgs()
-                 << "[DebugInfoPass] Failed to insert DISubprogram:"
+      LLVM_DEBUG(
+          dbgs() << "[DebugInfoDiscoveryPass] Failed to insert DISubprogram:"
                  << FuncDISP->getName() << " for Function "
                  << FunctionDie.getName(llvm::DINameKind::LinkageName)
                  << " into the DISubpgrogram set\n");
@@ -298,9 +298,10 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
     auto *MFResult = FAM.getCachedResult<llvm::MachineFunctionAnalysis>(F);
 
     if (!MFResult) {
-      Ctx.emitError(llvm::toString(LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
-          "[DebugInfoPass] No MachineFunction found for function {0}\n",
-          F.getName()))));
+      Ctx.emitError(llvm::toString(LUTHIER_MAKE_GENERIC_ERROR(
+          llvm::formatv("[DebugInfoDiscoveryPass] No MachineFunction found for "
+                        "function {0}\n",
+                        F.getName()))));
       continue;
     }
 
@@ -332,11 +333,11 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
         // Calculate offset from code object load base
         uint64_t Offset = TraceAddr - AllocBaseAddr;
 
-        LLVM_DEBUG(
-            dbgs() << llvm::formatv(
-                "[DebugInfoPass] MI at Trace Addr {0:x} From Entry Addr {1:x}, "
-                "Alloc Base {2:x}, DWARF offset {3:x}\n",
-                TraceAddr, EntryPointAddr, AllocBaseAddr, Offset));
+        LLVM_DEBUG(dbgs() << llvm::formatv(
+                       "[DebugInfoDiscoveryPass] MI at Trace Addr {0:x} From "
+                       "Entry Addr {1:x}, Alloc Base {2:x}, "
+                       "DWARF offset {3:x}\n",
+                       TraceAddr, EntryPointAddr, AllocBaseAddr, Offset));
 
         llvm::object::SectionedAddress SectionnedAddress;
         SectionnedAddress.Address = Offset;
@@ -364,10 +365,10 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
           } else {
             Scope = LinkageNameToDISP.lookup(Frame.FunctionName);
             if (!Scope) {
-              LLVM_DEBUG(dbgs()
-                         << "[DebugInfoPass] Function: " << Frame.FunctionName
-                         << " has no DISubprogram. The InlinedAt chain "
-                            "terminates early.\n");
+              LLVM_DEBUG(dbgs() << "[DebugInfoDiscoveryPass] Function: "
+                                << Frame.FunctionName
+                                << " has no DISubprogram. The InlinedAt chain "
+                                   "terminates early.\n");
               break;
             }
             llvm::DILocation *CurrentLoc = llvm::DILocation::get(
@@ -385,11 +386,12 @@ llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
           }
         }
 
-        LLVM_DEBUG(dbgs() << llvm::formatv(
-                       "[DebugInfoPass] MI at Trace Addr {3:x} attached to "
-                       "{0}:{1}:{2}\n",
-                       llvm::sys::path::filename(DILoc->getFilename()),
-                       DILoc->getLine(), DILoc->getColumn(), TraceAddr););
+        LLVM_DEBUG(
+            dbgs() << llvm::formatv(
+                "[DebugInfoDiscoveryPass] MI at Trace Addr {3:x} attached to "
+                "{0}:{1}:{2}\n",
+                llvm::sys::path::filename(DILoc->getFilename()),
+                DILoc->getLine(), DILoc->getColumn(), TraceAddr););
       }
     }
   }

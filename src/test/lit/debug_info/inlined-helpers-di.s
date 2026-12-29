@@ -1,7 +1,7 @@
 // RUN: llvm-mc -g --triple amdgcn-amd-amdhsa -mcpu=gfx942 -filetype=obj %s -o %t.o && \
 // RUN: ld.lld -shared -o %t %t.o && \
 // RUN: luthier-llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx942 \
-// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-populate-debug-info,print-mir-prepare,function(machine-function(print)))' \
+// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-debug-info-discovery,print-mir-prepare,function(machine-function(print)))' \
 // RUN:   -code-object-paths=%t \
 // RUN:   -initial-entrypoint=0:_Z13square_kernelPffi.kd \
 // RUN:   -initial-execution-point=0:_Z13square_kernelPffi.kd \
@@ -12,7 +12,7 @@
 // Captured separately then concatenated in a fixed order.
 // RUN: cat %t.ir %t.mir | FileCheck %s
 //
-// Tests that DebugInfoPass rebuilds inlinedAt chains for
+// Tests that DebugInfoDiscoveryPass rebuilds inlinedAt chains for
 // code inlined from a header file, two levels deep.
 // Assembly below was generated from:
 //
@@ -35,7 +35,7 @@
 //
 // -gline-tables-only keeps the DWARF small (line tables + subprogram and
 // inlined-subroutine DIEs only). -fdebug-info-for-profiling is needed because
-// plain -gline-tables-only omits DW_AT_linkage_name, which DebugInfoPass uses
+// plain -gline-tables-only omits DW_AT_linkage_name, which DebugInfoDiscoveryPass uses
 // to key its subprogram cache.
 //
 // Expected chains (cross-checked with llvm-symbolizer --inlining):
