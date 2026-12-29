@@ -100,11 +100,7 @@ protected:
   /// subarch or the slice is neither bitcode nor SPIR-V.
   llvm::Error addSlice(llvm::MemoryBufferRef Slice, llvm::StringRef ID);
 
-  /// Find a precompiled slice whose ISA is compatible with the requested one:
-  /// its triple must equal \p T, its xnack / sramecc settings must not
-  /// conflict with \p Xnack / \p SramEcc (\c Any matches anything), and its
-  /// binary subtarget features must match \p Features.
-  /// Returns \c nullptr when no slice is compatible. Caller must hold \c Mutex.
+  /// Find a precompiled slice whose ISA is compatible with the requested one.
   llvm::Expected<const SliceInfo *>
   findCompatibleSlice(const llvm::Triple &T,
                       const llvm::SubtargetFeatures &Features,
