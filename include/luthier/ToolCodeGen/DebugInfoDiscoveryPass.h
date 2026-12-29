@@ -20,6 +20,9 @@
 
 namespace luthier {
 
+/// \brief A pass in charge of discovering any DWARF info associated with any
+/// of the trace functions inside the target module and populating them for
+/// use by the downstream passes
 class DebugInfoDiscoveryPass
     : public llvm::RequiredPassInfoMixin<DebugInfoDiscoveryPass> {
 public:
