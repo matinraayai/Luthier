@@ -23,6 +23,8 @@
 #include "luthier/Common/ErrorCheck.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/LLVM/streams.h"
+#include <AMDGPUTargetMachine.h>
+#include <GCNSubtarget.h>
 #include <algorithm>
 #include <cstring>
 #include <llvm/ADT/STLExtras.h>
@@ -43,7 +45,6 @@
 #include <llvm/TargetParser/AMDGPUTargetParser.h>
 #include <memory>
 #include <tuple>
-#include <GCNSubtarget.h>
 
 #ifdef LUTHIER_HAS_SPIRV_TRANSLATOR
 #include "luthier/ToolIRCompilation/FinalizeIntrinsicsPass.h"
@@ -141,6 +142,21 @@ parseOffloadBundle(llvm::MemoryBufferRef Bundle,
   return llvm::Error::success();
 }
 
+/// \returns a printable name of \p Setting for debug and error messages
+llvm::StringRef targetIDSettingName(llvm::AMDGPU::TargetIDSetting Setting) {
+  switch (Setting) {
+  case llvm::AMDGPU::TargetIDSetting::Unsupported:
+    return "unsupported";
+  case llvm::AMDGPU::TargetIDSetting::Any:
+    return "any";
+  case llvm::AMDGPU::TargetIDSetting::Off:
+    return "off";
+  case llvm::AMDGPU::TargetIDSetting::On:
+    return "on";
+  }
+  llvm_unreachable("Unknown TargetIDSetting");
+}
+
 } // namespace
 
 llvm::Error ToolDeviceCodeParser::addSlice(llvm::MemoryBufferRef Slice,
@@ -148,48 +164,55 @@ llvm::Error ToolDeviceCodeParser::addSlice(llvm::MemoryBufferRef Slice,
   const llvm::file_magic Magic = llvm::identify_magic(Slice.getBuffer());
   if (Magic == llvm::file_magic::bitcode) {
     // Read the slice's LLVM ISA straight from its bitcode rather than trusting
-    // the bundle entry ID label: the triple from the module header, and the
-    // CPU/features from the per-function target-cpu/target-features attributes
-    // clang stamps. Parse into a throwaway local context so the module's reader
-    // does not outlive this scope / alias the retained bundle buffers.
+    // the bundle entry ID label: the triple from the module header (its
+    // subarch identifies the processor), the module flags (e.g. amdgpu.xnack,
+    // amdgpu.sramecc), and the features from the target-features attribute of
+    // the first function that has one. The module is loaded lazily into a
+    // throwaway context; function bodies are never materialized.
     llvm::Expected<std::string> TripleOrErr =
         llvm::getBitcodeTargetTriple(Slice);
     if (!TripleOrErr)
       return TripleOrErr.takeError();
     llvm::Triple TT(*TripleOrErr);
+    if (llvm::AMDGPU::getArchNameFromSubArch(TT.getSubArch()).empty())
+      return LUTHIER_MAKE_GENERIC_ERROR(
+          "Bitcode slice '" + ID.str() + "' has target triple '" + TT.str() +
+          "' which carries no AMDGPU subarch; cannot determine its ISA.");
 
-    std::string CPU;
+    llvm::AMDGPU::TargetIDSetting Xnack;
+    llvm::AMDGPU::TargetIDSetting SramEcc;
     llvm::SubtargetFeatures Features;
     {
       llvm::LLVMContext ScanCtx;
       llvm::Expected<std::unique_ptr<llvm::Module>> MOrErr =
-          llvm::parseBitcodeFile(Slice, ScanCtx);
+          llvm::getLazyBitcodeModule(Slice, ScanCtx);
       if (!MOrErr)
         return MOrErr.takeError();
-      const llvm::Module &M = **MOrErr;
+      llvm::Module &M = **MOrErr;
+      if (llvm::Error E = M.materializeMetadata())
+        return E;
+      Xnack = llvm::GCNTargetMachine::getTargetIDSettingFromModuleFlag(
+          M, "amdgpu.xnack");
+      SramEcc = llvm::GCNTargetMachine::getTargetIDSettingFromModuleFlag(
+          M, "amdgpu.sramecc");
       for (const llvm::Function &F : M) {
-        if (F.hasFnAttribute("target-cpu")) {
-          CPU = F.getFnAttribute("target-cpu").getValueAsString().str();
-          if (F.hasFnAttribute("target-features"))
-            Features = llvm::SubtargetFeatures(
-                F.getFnAttribute("target-features").getValueAsString());
+        if (F.hasFnAttribute("target-features")) {
+          Features = llvm::SubtargetFeatures(
+              F.getFnAttribute("target-features").getValueAsString());
           break;
         }
       }
     }
-    if (CPU.empty())
-      return LUTHIER_MAKE_GENERIC_ERROR(
-          "Bitcode slice '" + ID.str() +
-          "' carries no function with a target-cpu attribute; cannot determine "
-          "its ISA.");
 
-    LLVM_DEBUG(luthier::dbgs() << "[ToolDeviceCodeParser] addBitcodeSlice id=["
-                               << ID << "] isa=[" << TT.str() << "-" << CPU
-                               << ":" << Features.getString()
-                               << "] bcSize=" << Slice.getBufferSize() << "\n");
+    LLVM_DEBUG(luthier::dbgs()
+               << "[ToolDeviceCodeParser] addBitcodeSlice id=[" << ID
+               << "] isa=[" << TT.str() << ":" << Features.getString()
+               << "] xnack=" << targetIDSettingName(Xnack)
+               << " sramecc=" << targetIDSettingName(SramEcc)
+               << " bcSize=" << Slice.getBufferSize() << "\n");
 
     Slices.push_back(
-        {std::move(TT), std::move(CPU), std::move(Features), Slice});
+        {std::move(TT), std::move(Features), Xnack, SramEcc, Slice});
     return llvm::Error::success();
   }
   /// TODO: Support more than one SPIR-V slice
@@ -209,8 +232,9 @@ llvm::Error ToolDeviceCodeParser::addSlice(llvm::MemoryBufferRef Slice,
 
 llvm::Expected<const ToolDeviceCodeParser::SliceInfo *>
 ToolDeviceCodeParser::findCompatibleSlice(
-    const llvm::Triple &T, llvm::StringRef CPU,
-    const llvm::SubtargetFeatures &Features) {
+    const llvm::Triple &T, const llvm::SubtargetFeatures &Features,
+    llvm::AMDGPU::TargetIDSetting Xnack,
+    llvm::AMDGPU::TargetIDSetting SramEcc) {
   std::string TgtErr;
   const llvm::Target *TheTarget = llvm::TargetRegistry::lookupTarget(T, TgtErr);
   if (TheTarget == nullptr)
@@ -219,6 +243,12 @@ ToolDeviceCodeParser::findCompatibleSlice(
         "AMDGPU target registered?)",
         T.str(), TgtErr));
 
+  const llvm::StringRef CPU =
+      llvm::AMDGPU::getArchNameFromSubArch(T.getSubArch());
+  if (CPU.empty())
+    return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
+        "Requested triple {0} carries no AMDGPU subarch.", T.str()));
+
   const std::string ReqFS = Features.getString();
   std::unique_ptr<llvm::MCSubtargetInfo> ReqSTI(
       TheTarget->createMCSubtargetInfo(T, CPU, ReqFS));
@@ -226,11 +256,8 @@ ToolDeviceCodeParser::findCompatibleSlice(
     return LUTHIER_MAKE_GENERIC_ERROR(
         "createMCSubtargetInfo returned nullptr for the requested ISA.");
 
-  const llvm::AMDGPU::TargetID ReqID =
-      llvm::AMDGPU::TargetID::createFromSubtargetFeatures(T, CPU, ReqFS);
-
   /// lambda used to check for compatibility between the ISAs regarding xnack
-  /// and sramecc features
+  /// and sramecc settings
   auto featureCompat = [](llvm::AMDGPU::TargetIDSetting Req,
                           llvm::AMDGPU::TargetIDSetting Slice) {
     using S = llvm::AMDGPU::TargetIDSetting;
@@ -246,24 +273,20 @@ ToolDeviceCodeParser::findCompatibleSlice(
       llvm::AMDGPU::FeatureCuMode};
 
   for (const SliceInfo &S : Slices) {
-    if (!S.TT.isCompatibleWith(T) || S.CPU != CPU)
+    if (S.TT != T)
       continue;
 
-    const std::string SliceFS = S.Features.getString();
+    if (!featureCompat(Xnack, S.Xnack) || !featureCompat(SramEcc, S.SramEcc))
+      continue;
+
     std::unique_ptr<llvm::MCSubtargetInfo> SliceSTI(
-        TheTarget->createMCSubtargetInfo(S.TT, S.CPU, SliceFS));
+        TheTarget->createMCSubtargetInfo(S.TT, CPU, S.Features.getString()));
     if (!SliceSTI)
       continue;
 
-    const llvm::AMDGPU::TargetID SliceID =
-        llvm::AMDGPU::TargetID::createFromSubtargetFeatures(S.TT, S.CPU,
-                                                            SliceFS);
-    if (!featureCompat(ReqID.getXnackSetting(), SliceID.getXnackSetting()))
-      continue;
-    if (!featureCompat(ReqID.getSramEccSetting(), SliceID.getSramEccSetting()))
-      continue;
-
     bool BinaryMismatch = false;
+    /// FIXME: How can we correctly match the features when the module itself
+    /// doesn't have any functions?
     for (unsigned Feat : BinaryFeatures) {
       if (ReqSTI->hasFeature(Feat) != SliceSTI->hasFeature(Feat)) {
         BinaryMismatch = true;
@@ -394,12 +417,15 @@ static llvm::Error linkDeviceLibs(llvm::Module &M, llvm::StringRef CPU,
 llvm::Expected<std::unique_ptr<llvm::Module>>
 ToolDeviceCodeParser::translateSpirvFallback(
     const llvm::Triple &T, llvm::StringRef CPU,
-    const llvm::SubtargetFeatures &Features, llvm::LLVMContext &Ctx,
-    llvm::OptimizationLevel OptLevel) {
+    const llvm::SubtargetFeatures &Features,
+    llvm::AMDGPU::TargetIDSetting Xnack, llvm::AMDGPU::TargetIDSetting SramEcc,
+    llvm::LLVMContext &Ctx, llvm::OptimizationLevel OptLevel) {
 #ifndef LUTHIER_HAS_SPIRV_TRANSLATOR
   (void)T;
   (void)CPU;
   (void)Features;
+  (void)Xnack;
+  (void)SramEcc;
   (void)Ctx;
   return LUTHIER_MAKE_GENERIC_ERROR(
       "No precompiled slice matched the requested ISA and Luthier was built "
@@ -442,6 +468,14 @@ ToolDeviceCodeParser::translateSpirvFallback(
         "createTargetMachine returned nullptr for the SPIR-V fallback.");
   M->setTargetTriple(T);
   M->setDataLayout(TM->createDataLayout());
+  for (auto [Name, Setting] : {std::pair{"amdgpu.xnack", Xnack},
+                               std::pair{"amdgpu.sramecc", SramEcc}}) {
+    if (Setting == llvm::AMDGPU::TargetIDSetting::On ||
+        Setting == llvm::AMDGPU::TargetIDSetting::Off)
+      M->addModuleFlag(
+          llvm::Module::Error, Name,
+          static_cast<uint32_t>(Setting == llvm::AMDGPU::TargetIDSetting::On));
+  }
 
   // Link against device libs
   if (llvm::Error E = linkDeviceLibs(*M, CPU, Features))
@@ -486,7 +520,7 @@ ToolDeviceCodeParser::translateSpirvFallback(
 
   /// Put the JIT-compiled slice at the front since it is likely to be asked for
   /// again
-  Slices.insert(Slices.begin(), SliceInfo{T, CPU.str(), Features, BcRef});
+  Slices.insert(Slices.begin(), SliceInfo{T, Features, Xnack, SramEcc, BcRef});
 
   LLVM_DEBUG(luthier::dbgs()
              << "[ToolDeviceCodeParser] SPIR-V JIT produced + cached "
@@ -496,46 +530,51 @@ ToolDeviceCodeParser::translateSpirvFallback(
 #endif
 }
 
-llvm::Expected<std::unique_ptr<llvm::Module>>
-ToolDeviceCodeParser::parseModule(const llvm::Triple &T, llvm::StringRef CPU,
-                                  const llvm::SubtargetFeatures &Features,
-                                  llvm::LLVMContext &Ctx,
-                                  llvm::OptimizationLevel OptLevel) {
+llvm::Expected<std::unique_ptr<llvm::Module>> ToolDeviceCodeParser::parseModule(
+    const llvm::Triple &T, llvm::StringRef CPU,
+    const llvm::SubtargetFeatures &Features,
+    llvm::AMDGPU::TargetIDSetting Xnack, llvm::AMDGPU::TargetIDSetting SramEcc,
+    llvm::LLVMContext &Ctx, llvm::OptimizationLevel OptLevel) {
   std::lock_guard Lock(Mutex);
   LLVM_DEBUG(luthier::dbgs()
              << "[ToolDeviceCodeParser] parseModule ISA=[" << T.str() << "-"
-             << CPU << ":" << Features.getString() << "]\n");
+             << CPU << ":" << Features.getString()
+             << "] xnack=" << targetIDSettingName(Xnack)
+             << " sramecc=" << targetIDSettingName(SramEcc) << "\n");
 
   // Otherwise look for a precompiled slice whose bitcode ISA is compatible with
   // the requested one.
   llvm::Expected<const SliceInfo *> SliceOrErr =
-      findCompatibleSlice(T, CPU, Features);
+      findCompatibleSlice(T, Features, Xnack, SramEcc);
   if (!SliceOrErr)
     return SliceOrErr.takeError();
   if (const SliceInfo *S = *SliceOrErr) {
     LLVM_DEBUG(luthier::dbgs()
                << "[ToolDeviceCodeParser]   matched slice [" << S->TT.str()
-               << "-" << S->CPU << ":" << S->Features.getString()
-               << "], parsing " << S->Bitcode.getBufferSize()
-               << " bytes of bitcode\n");
+               << ":" << S->Features.getString()
+               << "] xnack=" << targetIDSettingName(S->Xnack)
+               << " sramecc=" << targetIDSettingName(S->SramEcc) << ", parsing "
+               << S->Bitcode.getBufferSize() << " bytes of bitcode\n");
     return llvm::parseBitcodeFile(S->Bitcode, Ctx);
   }
 
   // No compatible slice. Try the SPIR-V JIT fallback
   if (SpirvSlice)
-    return translateSpirvFallback(T, CPU, Features, Ctx, OptLevel);
+    return translateSpirvFallback(T, CPU, Features, Xnack, SramEcc, Ctx,
+                                  OptLevel);
 
   std::string AvailKeys;
   llvm::raw_string_ostream OS(AvailKeys);
   for (const SliceInfo &S : Slices)
-    OS << "  [" << S.TT.str() << "-" << S.CPU << ":" << S.Features.getString()
-       << "]\n";
+    OS << "  [" << S.TT.str() << ":" << S.Features.getString()
+       << "] xnack=" << targetIDSettingName(S.Xnack)
+       << " sramecc=" << targetIDSettingName(S.SramEcc) << "\n";
   return LUTHIER_MAKE_GENERIC_ERROR(llvm::formatv(
       "No embedded bitcode compatible with the requested LLVM ISA tuple, and "
-      "no SPIR-V slice for the JIT fallback. Requested: [{0}-{1}:{2}]. "
-      "Available ({3} "
-      "slices):\n{4}",
-      T.str(), CPU, Features.getString(), Slices.size(), AvailKeys));
+      "no SPIR-V slice for the JIT fallback. Requested: [{0}-{1}:{2}] "
+      "xnack={3} sramecc={4}. Available ({5} slices):\n{6}",
+      T.str(), CPU, Features.getString(), targetIDSettingName(Xnack),
+      targetIDSettingName(SramEcc), Slices.size(), AvailKeys));
 }
 
 llvm::Error ToolDeviceCodeParser::parseAndLinkIntoModule(
@@ -545,7 +584,14 @@ llvm::Error ToolDeviceCodeParser::parseAndLinkIntoModule(
   llvm::LLVMContext &Ctx = DestModule.getContext();
   const llvm::Triple TT = DestModule.getTargetTriple();
 
-  auto SubOrErr = parseModule(TT, CPU, Features, Ctx, OptLevel);
+  const llvm::AMDGPU::TargetIDSetting Xnack =
+      llvm::GCNTargetMachine::getTargetIDSettingFromModuleFlag(DestModule,
+                                                               "amdgpu.xnack");
+  const llvm::AMDGPU::TargetIDSetting SramEcc =
+      llvm::GCNTargetMachine::getTargetIDSettingFromModuleFlag(
+          DestModule, "amdgpu.sramecc");
+
+  auto SubOrErr = parseModule(TT, CPU, Features, Xnack, SramEcc, Ctx, OptLevel);
   LUTHIER_RETURN_ON_ERROR(SubOrErr.takeError());
   std::unique_ptr<llvm::Module> Sub = std::move(*SubOrErr);
 

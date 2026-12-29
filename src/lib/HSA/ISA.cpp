@@ -19,6 +19,7 @@
 #include "luthier/HSA/ISA.h"
 #include "luthier/Common/GenericLuthierError.h"
 #include "luthier/HSA/HsaError.h"
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringRef.h>
@@ -53,44 +54,6 @@ inline llvm::Error parseIsaName(llvm::StringRef IsaName,
 }
 
 llvm::Expected<std::string>
-isaGetArchitecture(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                   hsa_isa_t ISA) {
-  llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  llvm::SmallVector<llvm::StringRef> IsaNameComponents;
-  LUTHIER_RETURN_ON_ERROR(parseIsaName(*IsaNameOrErr, IsaNameComponents));
-  return IsaNameComponents[0].str();
-}
-
-llvm::Expected<std::string>
-isaGetVendor(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA) {
-  llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  llvm::SmallVector<llvm::StringRef> IsaNameComponents;
-  LUTHIER_RETURN_ON_ERROR(parseIsaName(*IsaNameOrErr, IsaNameComponents));
-  return IsaNameComponents[1].str();
-}
-
-llvm::Expected<std::string>
-isaGetOperatingSystem(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                      hsa_isa_t ISA) {
-  llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  llvm::SmallVector<llvm::StringRef> IsaNameComponents;
-  LUTHIER_RETURN_ON_ERROR(parseIsaName(*IsaNameOrErr, IsaNameComponents));
-  return std::move(IsaNameComponents[2].str());
-}
-llvm::Expected<std::string>
-isaGetEnvironment(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                  hsa_isa_t ISA) {
-  auto IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  llvm::SmallVector<llvm::StringRef> IsaNameComponents;
-  LUTHIER_RETURN_ON_ERROR(parseIsaName(*IsaNameOrErr, IsaNameComponents));
-  return IsaNameComponents[3].str();
-}
-
-llvm::Expected<std::string>
 isaGetGPUName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA) {
   auto IsaNameOrErr = isaGetName(CoreApi, ISA);
   LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
@@ -104,29 +67,39 @@ isaGetGPUName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA) {
   return Features[0].str();
 }
 
-llvm::Expected<bool>
-isaGetXnackSupport(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                   hsa_isa_t ISA) {
-  auto IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  auto XNack = IsaNameOrErr->find("xnack");
-  if (XNack == std::string::npos)
-    return false;
-  else {
-    return (*IsaNameOrErr)[XNack + strlen("xnack")] == '+';
+/// \returns the target ID setting of \p Feature in \p IsaName: \c On or
+/// \c Off if the name has a <tt>:Feature+</tt> or <tt>:Feature-</tt> field,
+/// \c Any otherwise
+static llvm::AMDGPU::TargetIDSetting
+getTargetIDSettingFromIsaName(llvm::StringRef IsaName,
+                              llvm::StringRef Feature) {
+  llvm::SmallVector<llvm::StringRef, 4> Fields;
+  IsaName.split(Fields, ':', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+  /// The first field is the triple and processor; target ID fields follow
+  for (llvm::StringRef Field : llvm::drop_begin(Fields)) {
+    if (Field.drop_back() != Feature)
+      continue;
+    if (Field.back() == '+')
+      return llvm::AMDGPU::TargetIDSetting::On;
+    if (Field.back() == '-')
+      return llvm::AMDGPU::TargetIDSetting::Off;
   }
+  return llvm::AMDGPU::TargetIDSetting::Any;
 }
 
-llvm::Expected<bool>
+llvm::Expected<llvm::AMDGPU::TargetIDSetting>
+isaGetXnackSupport(const ApiTableContainer<::CoreApiTable> &CoreApi,
+                   hsa_isa_t ISA) {
+  llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
+  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
+  return getTargetIDSettingFromIsaName(*IsaNameOrErr, "xnack");
+}
+
+llvm::Expected<llvm::AMDGPU::TargetIDSetting>
 isaGetSramEcc(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA) {
   llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
   LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  auto SRamECC = IsaNameOrErr->find("sramecc");
-  if (SRamECC == std::string::npos)
-    return false;
-  else {
-    return (*IsaNameOrErr)[SRamECC + strlen("sramecc")] == '+';
-  }
+  return getTargetIDSettingFromIsaName(*IsaNameOrErr, "sramecc");
 }
 
 llvm::Expected<llvm::Triple>
@@ -143,31 +116,12 @@ isaGetTargetTriple(const ApiTableContainer<::CoreApiTable> &CoreApi,
   /// For amdgcn ISA, correctly populate the subarch as required by newer
   /// LLVM versions
   if (TT.isAMDGCN() && TT.getSubArch() == llvm::Triple::NoSubArch) {
-    llvm::Triple::SubArchType SubArch =
-        llvm::AMDGPU::getSubArchFromGPUName(IsaNameComponents[4]);
+    llvm::Triple::SubArchType SubArch = llvm::AMDGPU::getSubArchFromGPUName(
+        IsaNameComponents[4].split(':').first);
     if (SubArch != llvm::Triple::NoSubArch)
       TT.setArch(llvm::Triple::amdgpu, SubArch);
   }
   return TT;
-}
-
-llvm::Expected<llvm::SubtargetFeatures>
-isaGetSubTargetFeatures(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                        hsa_isa_t ISA) {
-  llvm::Expected<std::string> IsaNameOrErr = isaGetName(CoreApi, ISA);
-  LUTHIER_RETURN_ON_ERROR(IsaNameOrErr.takeError());
-  llvm::SmallVector<llvm::StringRef> Features;
-  llvm::StringRef(*IsaNameOrErr)
-      .substr(IsaNameOrErr->find_first_of(':'))
-      .split(Features, ":");
-  // The +/- must be before the feature code for LLVM, not after
-  std::vector<std::string> FeaturesOut;
-  for (auto &Feat : Features) {
-    auto FeatureToggle = Feat.substr(Feat.size() - 1);
-    auto FeatureName = Feat.substr(0, Feat.size() - 1);
-    FeaturesOut.push_back((FeatureToggle + FeatureName).str());
-  }
-  return llvm::SubtargetFeatures(llvm::join(FeaturesOut, ","));
 }
 
 template <typename T>
@@ -335,8 +289,8 @@ isaCompatible(const ApiTableContainer<::CoreApiTable> &CoreApi,
               hsa_isa_t CodeObjectISA, hsa_isa_t AgentISA) {
   bool Result = false;
   LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
-      CoreApi.callFunction<&::CoreApiTable::hsa_isa_compatible_fn>(
-          CodeObjectISA, AgentISA, &Result),
+      CoreApi.callFunction<hsa_isa_compatible>(CodeObjectISA, AgentISA,
+                                               &Result),
       llvm::formatv("Failed to check compatibility of code object ISA {0:x} "
                     "with agent ISA {1:x}.",
                     CodeObjectISA.handle, AgentISA.handle)));

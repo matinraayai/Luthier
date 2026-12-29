@@ -115,13 +115,23 @@ void LiftLaunchedKernelsTool::onPackets(
           *reinterpret_cast<const llvm::amdhsa::kernel_descriptor_t *>(
               DispatchPacket->kernel_object);
 
-      std::unique_ptr<llvm::TargetMachine> TM;
-      LUTHIER_REPORT_FATAL_ON_ERROR(buildTargetMachineForKD(&KD).moveInto(TM));
+      auto TMAndFlagsOrErr = buildTargetMachineAndModuleFlagsFromKD(&KD);
+      LUTHIER_REPORT_FATAL_ON_ERROR(TMAndFlagsOrErr.takeError());
+      std::unique_ptr<llvm::TargetMachine> TM = std::move(TMAndFlagsOrErr->TM);
+      const llvm::AMDGPU::TargetIDSetting Xnack = TMAndFlagsOrErr->Xnack;
+      const llvm::AMDGPU::TargetIDSetting SramEcc = TMAndFlagsOrErr->SramEcc;
 
       llvm::LLVMContext Ctx;
       auto TargetM = std::make_unique<llvm::Module>("luthier.target", Ctx);
       TargetM->setTargetTriple(TM->getTargetTriple());
       TargetM->setDataLayout(TM->createDataLayout());
+      using llvm::AMDGPU::TargetIDSetting;
+      for (auto [Name, Setting] : {std::pair{"amdgpu.xnack", Xnack},
+                                   std::pair{"amdgpu.sramecc", SramEcc}}) {
+      if (Setting == TargetIDSetting::On || Setting == TargetIDSetting::Off)
+        TargetM->addModuleFlag(llvm::Module::Error, Name,
+                        static_cast<uint32_t>(Setting == TargetIDSetting::On));
+      }
       auto IModuleM = std::make_unique<llvm::Module>("luthier.imodule", Ctx);
       IModuleM->setTargetTriple(TM->getTargetTriple());
       IModuleM->setDataLayout(TM->createDataLayout());

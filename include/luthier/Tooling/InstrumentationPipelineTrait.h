@@ -78,7 +78,7 @@ namespace luthier {
 /// \brief CRTP trait that runs Luthier's per-dispatch instrumentation pipeline.
 ///
 /// \tparam Derived the concrete tool (an \c Tool subclass). It must provide
-/// \c buildTargetMachineForKD, \c parseModule, and be an
+/// \c buildTargetMachineAndModuleFlagsFromKD, \c parseModule, and be an
 /// \c InstrumentationPass for the
 /// payload-injection adapter cast to succeed — all of which \c Tool already
 /// supplies.
@@ -326,11 +326,22 @@ public:
     return Registry;
   }
 
+  /// The target machine of a kernel's agent, along with the xnack and sramecc
+  /// target ID settings of its ISA, which LLVM takes as module flags rather
+  /// than subtarget features
+  struct TargetMachineAndModuleFlags {
+    std::unique_ptr<llvm::TargetMachine> TM;
+    llvm::AMDGPU::TargetIDSetting Xnack;
+    llvm::AMDGPU::TargetIDSetting SramEcc;
+  };
+
   /// \param KD A kernel descriptor residing on device memory
   /// \returns The \c llvm::TargetMachine associated with the \c hsa_agent_t
-  /// that owns the \p KD on success, \c llvm::Error on failure.
-  llvm::Expected<std::unique_ptr<llvm::TargetMachine>>
-  buildTargetMachineForKD(const llvm::amdhsa::kernel_descriptor_t *KD) {
+  /// that owns the \p KD, along with the xnack and sramecc target ID settings
+  /// of its ISA on success, \c llvm::Error on failure.
+  llvm::Expected<TargetMachineAndModuleFlags>
+  buildTargetMachineAndModuleFlagsFromKD(
+      const llvm::amdhsa::kernel_descriptor_t *KD) {
     hsa_amd_pointer_info_t PointerInfo{};
     PointerInfo.size = sizeof(hsa_amd_pointer_info_t);
     LUTHIER_RETURN_ON_ERROR(LUTHIER_HSA_CALL_ERROR_CHECK(
@@ -351,9 +362,13 @@ public:
     LUTHIER_RETURN_ON_ERROR(TripleOrErr.takeError());
     auto CPUOrErr = hsa::isaGetGPUName(CoreTable, Isa);
     LUTHIER_RETURN_ON_ERROR(CPUOrErr.takeError());
-    auto FeaturesOrErr =
-        hsa::isaGetSubTargetFeatures(CoreTable, Isa);
-    LUTHIER_RETURN_ON_ERROR(FeaturesOrErr.takeError());
+    auto XnackOrErr = hsa::isaGetXnackSupport(CoreTable, Isa);
+    LUTHIER_RETURN_ON_ERROR(XnackOrErr.takeError());
+    auto SramEccOrErr = hsa::isaGetSramEcc(CoreTable, Isa);
+    LUTHIER_RETURN_ON_ERROR(SramEccOrErr.takeError());
+    /// xnack and sramecc are conveyed via module flags; the feature string only
+    /// carries the per-kernel features below
+    llvm::SubtargetFeatures Features;
 
     // Fold the per-kernel wavefront size and CU/WGP execution mode out of the
     // kernel descriptor into the subtarget feature string. Both features only
@@ -363,14 +378,13 @@ public:
       const bool IsWave32 = AMDHSA_BITS_GET(
           KD->kernel_code_properties,
           llvm::amdhsa::KERNEL_CODE_PROPERTY_ENABLE_WAVEFRONT_SIZE32);
-      FeaturesOrErr->AddFeature(IsWave32 ? "wavefrontsize32"
-                                         : "wavefrontsize64");
+      Features.AddFeature(IsWave32 ? "wavefrontsize32" : "wavefrontsize64");
       // WGP_MODE set => the kernel runs in WGP mode (cumode disabled); clear
       // => CU mode (cumode enabled).
       const bool IsWGPMode =
           AMDHSA_BITS_GET(KD->compute_pgm_rsrc1,
                           llvm::amdhsa::COMPUTE_PGM_RSRC1_GFX10_PLUS_WGP_MODE);
-      FeaturesOrErr->AddFeature("cumode", /*Enable=*/!IsWGPMode);
+      Features.AddFeature("cumode", /*Enable=*/!IsWGPMode);
       // TODO: add missing tgsplit feature
     }
 
@@ -386,12 +400,13 @@ public:
     // Force this to on to support ctor/dtor kernels
     TMOpts.UseInitArray = true;
     std::unique_ptr<llvm::TargetMachine> TM(TheTarget->createTargetMachine(
-        *TripleOrErr, *CPUOrErr, FeaturesOrErr->getString(), TMOpts,
+        *TripleOrErr, *CPUOrErr, Features.getString(), TMOpts,
         /*RM=*/std::nullopt));
     LUTHIER_RETURN_ON_ERROR(LUTHIER_GENERIC_ERROR_CHECK(
         TM != nullptr, "createTargetMachine returned nullptr."));
     TM->setOptLevel(llvm::CodeGenOptLevel::Default);
-    return TM;
+    return TargetMachineAndModuleFlags{std::move(TM), *XnackOrErr,
+                                       *SramEccOrErr};
   }
 
   /// Register the common set of instrumentation analyses on \p MAM / \p MFAM
@@ -484,14 +499,26 @@ private:
       llvm::OptimizationLevel Level) {
     Derived &D = derived();
 
-    std::unique_ptr<llvm::TargetMachine> TM;
-    LUTHIER_RETURN_ON_ERROR(
-        buildTargetMachineForKD(&TargetMachineKD).moveInto(TM));
+    auto TMAndFlagsOrErr =
+        buildTargetMachineAndModuleFlagsFromKD(&TargetMachineKD);
+    LUTHIER_RETURN_ON_ERROR(TMAndFlagsOrErr.takeError());
+    std::unique_ptr<llvm::TargetMachine> TM = std::move(TMAndFlagsOrErr->TM);
+    const llvm::AMDGPU::TargetIDSetting Xnack = TMAndFlagsOrErr->Xnack;
+    const llvm::AMDGPU::TargetIDSetting SramEcc = TMAndFlagsOrErr->SramEcc;
 
     llvm::LLVMContext Ctx;
     auto TargetM = std::make_unique<llvm::Module>("luthier.target", Ctx);
     TargetM->setTargetTriple(TM->getTargetTriple());
     TargetM->setDataLayout(TM->createDataLayout());
+
+    using llvm::AMDGPU::TargetIDSetting;
+    for (auto [Name, Setting] : {std::pair{"amdgpu.xnack", Xnack},
+                                 std::pair{"amdgpu.sramecc", SramEcc}}) {
+      if (Setting == TargetIDSetting::On || Setting == TargetIDSetting::Off)
+        TargetM->addModuleFlag(
+            llvm::Module::Error, Name,
+            static_cast<uint32_t>(Setting == TargetIDSetting::On));
+    }
 
     // The prototype owns both modules for the whole run. The instrumentation
     // module holds the tool's hooks: either the tool builds it, or its embedded
@@ -509,7 +536,7 @@ private:
       IModuleM = D.createInstrumentationModule(Ctx);
     } else {
       LUTHIER_RETURN_ON_ERROR(
-          D.parseModule(ToolTriple, ToolCPU, ToolFeatures, Ctx)
+          D.parseModule(ToolTriple, ToolCPU, ToolFeatures, Xnack, SramEcc, Ctx)
               .moveInto(IModuleM));
     }
     IModuleM->setTargetTriple(ToolTriple);

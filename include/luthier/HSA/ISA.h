@@ -25,6 +25,7 @@
 #include <functional>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/Error.h>
+#include <llvm/TargetParser/AMDGPUTargetParser.h>
 #include <llvm/TargetParser/SubtargetFeature.h>
 #include <llvm/TargetParser/Triple.h>
 
@@ -54,50 +55,26 @@ isaFromName(const ApiTableContainer<::CoreApiTable> &CoreApi,
 llvm::Expected<std::string>
 isaGetName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA);
 
-/// \returns Expects the architecture field of the LLVM target triple of the
-/// \p ISA
-[[nodiscard]] llvm::Expected<std::string>
-isaGetArchitecture(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                   hsa_isa_t ISA);
-
-/// \returns Expects the vendor field of the LLVM target triple of the \p ISA
-[[nodiscard]] llvm::Expected<std::string>
-isaGetVendor(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA);
-
-/// \returns Expects the OS field of the LLVM target triple of the \p ISA
-[[nodiscard]] llvm::Expected<std::string>
-isaGetOperatingSystem(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                      hsa_isa_t ISA);
-
-/// \returns the environment field of the LLVM target triple of the \p ISA
-[[nodiscard]] llvm::Expected<std::string>
-isaGetEnvironment(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                  hsa_isa_t ISA);
-
 /// \returns the name of the GPU processor of the \p ISA
 [[nodiscard]] llvm::Expected<std::string>
 isaGetGPUName(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA);
 
-/// \returns Expects \c true if the \p ISA enables XNACK, \c false
-/// otherwise
-[[nodiscard]] llvm::Expected<bool>
+/// \returns Expects the XNACK target ID setting of the \p ISA: \c On or
+/// \c Off if the ISA name specifies \c xnack+ or \c xnack-, \c Any otherwise
+[[nodiscard]] llvm::Expected<llvm::AMDGPU::TargetIDSetting>
 isaGetXnackSupport(const ApiTableContainer<::CoreApiTable> &CoreApi,
                    hsa_isa_t ISA);
 
-/// \returns Expects \c true if the \p ISA has SRAM error correction, \c false
+/// \returns Expects the SRAM ECC target ID setting of the \p ISA: \c On or
+/// \c Off if the ISA name specifies \c sramecc+ or \c sramecc-, \c Any
 /// otherwise
-[[nodiscard]] llvm::Expected<bool>
+[[nodiscard]] llvm::Expected<llvm::AMDGPU::TargetIDSetting>
 isaGetSramEcc(const ApiTableContainer<::CoreApiTable> &CoreApi, hsa_isa_t ISA);
 
 /// \returns Expects the \c llvm::Triple of the \p ISA
 [[nodiscard]] llvm::Expected<llvm::Triple>
 isaGetTargetTriple(const ApiTableContainer<::CoreApiTable> &CoreApi,
                    hsa_isa_t ISA);
-
-/// \returns Expects the LLVM subtarget feature string of the \p ISA
-[[nodiscard]] llvm::Expected<llvm::SubtargetFeatures>
-isaGetSubTargetFeatures(const ApiTableContainer<::CoreApiTable> &CoreApi,
-                        hsa_isa_t ISA);
 
 /// Queries which machine models are supported by the \p ISA.
 /// Returns a two-element array indexed by \c hsa_machine_model_t:

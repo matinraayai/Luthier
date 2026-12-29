@@ -21,7 +21,6 @@
 #ifndef LUTHIER_TOOL_CODEGEN_TOOL_DEVICE_CODE_PARSER_H
 #define LUTHIER_TOOL_CODEGEN_TOOL_DEVICE_CODE_PARSER_H
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/ADT/StringMap.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Linker/Linker.h>
@@ -29,13 +28,12 @@
 #include <llvm/Support/Error.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/MemoryBufferRef.h>
+#include <llvm/TargetParser/AMDGPUTargetParser.h>
 #include <llvm/TargetParser/SubtargetFeature.h>
 #include <llvm/TargetParser/Triple.h>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
-#include <vector>
 
 namespace luthier {
 
@@ -45,8 +43,9 @@ namespace luthier {
 ///
 /// \details As of right now, this class only accepts clang offload bundle files
 /// (i.e. both compressed and uncompressed FAT binaries). Each bitcode entry's
-/// LLVM ISA (triple, CPU, and subtarget features) is read directly from the
-/// bitcode itself at construction.
+/// LLVM ISA (triple, module flags, and subtarget features) is read directly
+/// from the bitcode itself at construction. The target triple is expected to
+/// carry the AMDGPU subarch to indentify the slice's processor.
 ///
 /// When requested, this class returns loads the bitcode of a slice that is
 /// compatible with the requested ISA into an \c llvm::Module. In cases
@@ -66,9 +65,16 @@ protected:
   mutable std::recursive_mutex Mutex;
 
   struct SliceInfo {
+    /// Target triple of the slice; Its subarch field should identify the
+    /// target processor
     llvm::Triple TT;
-    std::string CPU;
+    /// Subtarget features (identifies wave32/64, tgtsplit and other
+    // kernel descriptor fields)
     llvm::SubtargetFeatures Features;
+    /// Value of the slice's \c amdgpu.xnack module flag
+    llvm::AMDGPU::TargetIDSetting Xnack;
+    /// Value of the slice's \c amdgpu.sramecc module flag
+    llvm::AMDGPU::TargetIDSetting SramEcc;
     llvm::MemoryBufferRef Bitcode;
   };
 
@@ -84,19 +90,22 @@ protected:
   llvm::SmallVector<std::unique_ptr<llvm::MemoryBuffer>, 2> RetainedBuffers;
 
   /// Register one fat-binary slice, dispatching on its leading magic. For an
-  /// LLVM bitcode slice, the triple/CPU/features are read from the bitcode
-  /// itself and a \c SliceInfo is appended to \c Slices; a SPIR-V slice is
+  /// LLVM bitcode slice, the triple and the \c amdgpu.xnack /
+  /// \c amdgpu.sramecc module flag values are read from the bitcode itself, the
+  /// subtarget features from the first function with a target-features
+  /// attribute, and a \c SliceInfo is appended to \c Slices; a SPIR-V slice is
   /// stashed in \c SpirvSlice.
   /// \p ID is the slice's Clang offload-bundle entry ID.
-  /// \returns \c llvm::Error when the bitcode carries no target-cpu or the
-  /// slice is neither bitcode nor SPIR-V.
+  /// \returns \c llvm::Error when the bitcode's triple carries no AMDGPU
+  /// subarch or the slice is neither bitcode nor SPIR-V.
   llvm::Error addSlice(llvm::MemoryBufferRef Slice, llvm::StringRef ID);
 
   /// Find a precompiled slice whose ISA is compatible with the requested one.
-  /// Returns \c nullptr when no slice is compatible. Caller must hold \c Mutex.
   llvm::Expected<const SliceInfo *>
-  findCompatibleSlice(const llvm::Triple &T, llvm::StringRef CPU,
-                      const llvm::SubtargetFeatures &Features);
+  findCompatibleSlice(const llvm::Triple &T,
+                      const llvm::SubtargetFeatures &Features,
+                      llvm::AMDGPU::TargetIDSetting Xnack,
+                      llvm::AMDGPU::TargetIDSetting SramEcc);
 
   /// SPIR-V -> AMDGCN JIT fallback. Translates \c SpirvSlice to LLVM IR for the
   /// requested ISA, runs an O3 default pipeline + the Luthier device tool
@@ -105,7 +114,9 @@ protected:
   /// is present or the translator was not built into this binary.
   llvm::Expected<std::unique_ptr<llvm::Module>> translateSpirvFallback(
       const llvm::Triple &T, llvm::StringRef CPU,
-      const llvm::SubtargetFeatures &Features, llvm::LLVMContext &Ctx,
+      const llvm::SubtargetFeatures &Features,
+      llvm::AMDGPU::TargetIDSetting Xnack,
+      llvm::AMDGPU::TargetIDSetting SramEcc, llvm::LLVMContext &Ctx,
       llvm::OptimizationLevel OptLevel = llvm::OptimizationLevel::O3);
 
 public:
@@ -127,15 +138,20 @@ public:
   /// \p Ctx. Returns the bitcode of a slice compatible with the requested ISA
   /// (see \c findCompatibleSlice). When no slice is compatible, falls back to a
   /// SPIR-V → AMDGCN JIT translation for the requested ISA (if a SPIR-V slice
-  /// is present and the translator is available). \p OptLevel indicates the
-  /// optimization level used to compile the SPIR-V slice
+  /// is present and the translator is available). \p Xnack and \p SramEcc are
+  /// the requested ISA's \c amdgpu.xnack / \c amdgpu.sramecc settings.
+  /// \p OptLevel indicates the optimization level used to compile the SPIR-V
+  /// slice
   llvm::Expected<std::unique_ptr<llvm::Module>>
   parseModule(const llvm::Triple &T, llvm::StringRef CPU,
-              const llvm::SubtargetFeatures &Features, llvm::LLVMContext &Ctx,
+              const llvm::SubtargetFeatures &Features,
+              llvm::AMDGPU::TargetIDSetting Xnack,
+              llvm::AMDGPU::TargetIDSetting SramEcc, llvm::LLVMContext &Ctx,
               llvm::OptimizationLevel OptLevel = llvm::OptimizationLevel::O3);
 
   /// Parses the embedded tool bitcode for the LLVM ISA tuple signified by
-  /// \p DestModule's Triple, \p CPU and \p Features, and links it against
+  /// \p DestModule's Triple and module flags, \p CPU and \p Features, and
+  /// links it against
   /// \p DestModule. \p Flag controls the flag used in the module
   /// linking operation; \p OptLevel indicates the optimization level used when
   /// falling back to the SPIRV translation path (if enabled in the build)
