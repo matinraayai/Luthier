@@ -25,7 +25,8 @@ class DebugInfoPass : public llvm::RequiredPassInfoMixin<DebugInfoPass> {
 public:
   DebugInfoPass() = default;
 
-  llvm::PreservedAnalyses run(Prototype &IP, PrototypeAnalysisManager &IPAM);
+  llvm::PreservedAnalyses run(llvm::Module &TargetModule,
+                              llvm::ModuleAnalysisManager &MAM);
 };
 
 class DebugInfoPrinterPass
@@ -33,7 +34,8 @@ class DebugInfoPrinterPass
 public:
   explicit DebugInfoPrinterPass(llvm::raw_ostream &OS) : OS(OS) {}
 
-  llvm::PreservedAnalyses run(Prototype &IP, PrototypeAnalysisManager &IPAM);
+  llvm::PreservedAnalyses run(llvm::Module &TargetModule,
+                              llvm::ModuleAnalysisManager &MAM);
 
 private:
   llvm::raw_ostream &OS;

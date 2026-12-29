@@ -35,6 +35,8 @@
 #endif
 MODULE_PASS("luthier-process-intrinsics-at-ir-level",
             ProcessIntrinsicsAtIRLevelPass())
+MODULE_PASS("luthier-populate-debug-info", DebugInfoPass())
+MODULE_PASS("luthier-print-debug-info", DebugInfoPrinterPass(llvm::outs()))
 #undef MODULE_PASS
 
 #ifndef FUNCTION_ANALYSIS
@@ -73,8 +75,6 @@ MACHINE_FUNCTION_PASS("luthier-sva-phys-vgpr-pin", SVAPhysVGPRPinPass())
 #define PROTOTYPE_PASS(NAME, CREATE_PASS)
 #endif
 PROTOTYPE_PASS("luthier-code-discovery", CodeDiscoveryPass())
-PROTOTYPE_PASS("luthier-populate-debug-info", DebugInfoPass())
-PROTOTYPE_PASS("luthier-print-debug-info", DebugInfoPrinterPass(llvm::outs()))
 PROTOTYPE_PASS("luthier-intrinsic-mir-lowering", IntrinsicMIRLoweringPass())
 PROTOTYPE_PASS("luthier-injected-payload-preserve-live-regs",
                InjectedPayloadPreserveLiveRegsPass())

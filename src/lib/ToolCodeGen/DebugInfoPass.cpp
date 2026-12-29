@@ -54,21 +54,17 @@
 
 namespace luthier {
 
-llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
-                                           PrototypeAnalysisManager &IPAM) {
-  llvm::Module &M = IP.getTargetModule();
-  llvm::LLVMContext &Ctx = M.getContext();
-
-  llvm::ModuleAnalysisManager &MAM =
-      IPAM.getResult<TargetModuleAnalysisManagerPrototypeProxy>(IP)
-          .getManager();
+llvm::PreservedAnalyses DebugInfoPass::run(llvm::Module &TargetModule,
+                                           llvm::ModuleAnalysisManager &MAM) {
+  llvm::LLVMContext &Ctx = TargetModule.getContext();
 
   const MemoryAllocationAccessor &SegAccessor =
-      MAM.getResult<MemoryAllocationAnalysis>(IP.getTargetModule())
+      MAM.getResult<MemoryAllocationAnalysis>(TargetModule)
           .getAccessor();
 
   llvm::FunctionAnalysisManager &FAM =
-      MAM.getResult<llvm::FunctionAnalysisManagerModuleProxy>(M).getManager();
+      MAM.getResult<llvm::FunctionAnalysisManagerModuleProxy>(TargetModule)
+          .getManager();
 
   llvm::DenseMap<const luthier::object::AMDGCNObjectFile *,
                  llvm::DenseMap<llvm::StringRef, llvm::DISubprogram *>>
@@ -84,7 +80,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
 
   llvm::DenseSet<llvm::DISubprogram *> DISPSet;
 
-  for (llvm::Function &F : M) {
+  for (llvm::Function &F : TargetModule) {
     auto EntryPoint = getFunctionEntryPoint(F);
     if (!EntryPoint) {
       LLVM_DEBUG(dbgs()
@@ -134,7 +130,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
       for (const std::unique_ptr<llvm::DWARFUnit> &CU :
            CodeObjectToDWARFCtx[CodeObject]->compile_units()) {
 
-        llvm::DIBuilder DIB(M);
+        llvm::DIBuilder DIB(TargetModule);
 
         llvm::StringRef CUName =
             CU->getUnitDIE().getName(llvm::DINameKind::ShortName);
@@ -402,21 +398,18 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
 }
 
 llvm::PreservedAnalyses
-DebugInfoPrinterPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
-  llvm::Module &M = IP.getTargetModule();
-
-  llvm::ModuleAnalysisManager &MAM =
-      IPAM.getResult<TargetModuleAnalysisManagerPrototypeProxy>(IP)
-          .getManager();
+DebugInfoPrinterPass::run(llvm::Module &TargetModule,
+                          llvm::ModuleAnalysisManager &MAM) {
 
   const MemoryAllocationAccessor &SegAccessor =
-      MAM.getResult<MemoryAllocationAnalysis>(M).getAccessor();
+      MAM.getResult<MemoryAllocationAnalysis>(TargetModule).getAccessor();
 
   std::unordered_set<const llvm::object::ObjectFile *> DumpedObjects;
 
-  OS << "=== DWARF Debug Info for Module: " << M.getName() << " ===\n";
+  OS << "=== DWARF Debug Info for Module: " << TargetModule.getName()
+     << " ===\n";
 
-  for (llvm::Function &F : M) {
+  for (llvm::Function &F : TargetModule) {
 
     auto EntryPointOpt = getFunctionEntryPoint(F);
     if (!EntryPointOpt)
@@ -425,7 +418,8 @@ DebugInfoPrinterPass::run(Prototype &IP, PrototypeAnalysisManager &IPAM) {
     uint64_t EntryPointAddr = EntryPointOpt->getEntryPointAddress();
     auto AllocationOrErr = SegAccessor.getAllocationDescriptor(EntryPointAddr);
     if (!AllocationOrErr) {
-      M.getContext().emitError(llvm::toString(AllocationOrErr.takeError()));
+      TargetModule.getContext().emitError(
+          llvm::toString(AllocationOrErr.takeError()));
       return llvm::PreservedAnalyses::all();
     }
 
