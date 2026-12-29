@@ -17,7 +17,6 @@
 #define LUTHIER_TOOL_CODE_GEN_DEBUG_INFO_DISCOVERY_PASS_H
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "llvm/IR/PassManager.h"
-#include "llvm/Support/raw_ostream.h"
 
 namespace luthier {
 
@@ -28,18 +27,6 @@ public:
 
   llvm::PreservedAnalyses run(llvm::Module &TargetModule,
                               llvm::ModuleAnalysisManager &MAM);
-};
-
-class DebugInfoPrinterPass
-    : public llvm::RequiredPassInfoMixin<DebugInfoPrinterPass> {
-public:
-  explicit DebugInfoPrinterPass(llvm::raw_ostream &OS) : OS(OS) {}
-
-  llvm::PreservedAnalyses run(llvm::Module &TargetModule,
-                              llvm::ModuleAnalysisManager &MAM);
-
-private:
-  llvm::raw_ostream &OS;
 };
 
 } // namespace luthier
