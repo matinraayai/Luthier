@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 #include "luthier/ToolCodeGen/DebugInfoPass.h"
 #include "luthier/Common/GenericLuthierError.h"
+#include "luthier/LLVM/streams.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
 #include "luthier/ToolCodeGen/MachineInstrTraceAddressAnalysis.h"
@@ -86,8 +87,9 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
   for (llvm::Function &F : M) {
     auto EntryPoint = getFunctionEntryPoint(F);
     if (!EntryPoint) {
-      LLVM_DEBUG(llvm::dbgs() << "[DebugInfoPass] No entry point for function "
-                              << F.getName() << "\n");
+      LLVM_DEBUG(dbgs()
+                 << "[DebugInfoPass] No entry point for function "
+                 << F.getName() << "\n");
       continue;
     }
     uint64_t EntryPointAddr = EntryPoint->getEntryPointAddress();
@@ -102,8 +104,9 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
     // Retrieve the code object
     const auto *CodeObject = AllocationOrErr->getAllocationCodeObject();
     if (!CodeObject) {
-      LLVM_DEBUG(llvm::dbgs() << "[DebugInfoPass] No CodeObject for function "
-                              << F.getName() << "\n");
+      LLVM_DEBUG(dbgs()
+                 << "[DebugInfoPass] No CodeObject for function " << F.getName()
+                 << "\n");
       continue;
     }
 
@@ -116,14 +119,14 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
 
     // Eagerly populate all subprogram DIEs in a new CodeObject
     if (CodeObjectToDWARFCtx.find(CodeObject) == CodeObjectToDWARFCtx.end()) {
-      LLVM_DEBUG(llvm::dbgs()
+      LLVM_DEBUG(dbgs()
                  << "[DebugInfoPass] Creating DWARFContext for CodeObject\n");
       CodeObjectToDWARFCtx[CodeObject] =
           llvm::DWARFContext::create(*CodeObject);
 
       if (CodeObjectToDWARFCtx.at(CodeObject)->getNumCompileUnits() == 0) {
         LLVM_DEBUG(
-            llvm::dbgs()
+            dbgs()
             << "[DebugInfoPass] Skipping CodeObject with no CompileUnits\n");
         continue;
       }
@@ -137,8 +140,8 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
             CU->getUnitDIE().getName(llvm::DINameKind::ShortName);
         llvm::StringRef CUDir = CU->getCompilationDir();
 
-        LLVM_DEBUG(llvm::dbgs() << "[DebugInfoPass] Creating DICompileUnit '"
-                                << CUName << "' in dir '" << CUDir << "'\n");
+        LLVM_DEBUG(dbgs() << "[DebugInfoPass] Creating DICompileUnit '"
+                                   << CUName << "' in dir '" << CUDir << "'\n");
 
         llvm::DIFile *CUFile = DIB.createFile(CUName, CUDir);
 
@@ -167,7 +170,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
             }
 
             if (Die.find(llvm::dwarf::DW_AT_declaration)) {
-              LLVM_DEBUG(llvm::dbgs()
+              LLVM_DEBUG(dbgs()
                          << "[DebugInfoPass] Skipping Function Declaration "
                          << FunctionName << "\n");
               continue;
@@ -199,7 +202,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
                 llvm::DISubprogram::SPFlagDefinition);
 
             if (CodeObjectLinkageNameToDISP[CodeObject].lookup(FunctionName)) {
-              LLVM_DEBUG(llvm::dbgs()
+              LLVM_DEBUG(dbgs()
                          << "[DebugInfoPass] Function " << FunctionName
                          << " will overwrite a cached DISubprogram entry\n");
             }
@@ -209,7 +212,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
             CodeObjectLinkageNameToDISP[CodeObject][FunctionName] = DISP;
             CodeObjectDIEOffsetToDISP[CodeObject][Die.getOffset()] = DISP;
 
-            LLVM_DEBUG(llvm::dbgs()
+            LLVM_DEBUG(dbgs()
                        << "[DebugInfoPass] Subprogram DIE: short='"
                        << ShortNameRef << "' linkage='" << LinkageNameRef
                        << "' line=" << LineNumber << " source_file='"
@@ -238,7 +241,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
 
     if (!FunctionDie) {
       LLVM_DEBUG(
-          llvm::dbgs() << llvm::formatv(
+          dbgs() << llvm::formatv(
               "[DebugInfoPass] No DWARFDie exists for function at offset {0:x}",
               EntryPointOffset));
       continue;
@@ -252,7 +255,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
     FuncDISP = CodeObjectDIEOffsetToDISP[CodeObject].lookup(FunctionDieOffset);
 
     if (!FuncDISP) {
-      LLVM_DEBUG(llvm::dbgs()
+      LLVM_DEBUG(dbgs()
                  << "[DebugInfoPass] No matching DISubprogram for "
                  << FunctionDie.getName(llvm::DINameKind::LinkageName) << "\n");
 
@@ -268,12 +271,13 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
       llvm::TempDISubprogram TempDISP = FuncDISP->clone();
       TempDISP->replaceLinkageName(llvm::MDString::get(Ctx, F.getName()));
       FuncDISP = llvm::MDNode::replaceWithDistinct(std::move(TempDISP));
-      LLVM_DEBUG(llvm::dbgs() << "[DebugInfoPass] DISubprogram duplicated for "
-                              << F.getName() << "\n");
+      LLVM_DEBUG(dbgs()
+                 << "[DebugInfoPass] DISubprogram duplicated for "
+                 << F.getName() << "\n");
     }
 
     if (!DISPSet.insert(FuncDISP).second) {
-      LLVM_DEBUG(llvm::dbgs()
+      LLVM_DEBUG(dbgs()
                  << "[DebugInfoPass] Failed to insert DISubprogram:"
                  << FuncDISP->getName() << " for Function "
                  << FunctionDie.getName(llvm::DINameKind::LinkageName)
@@ -333,7 +337,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
         uint64_t Offset = TraceAddr - AllocBaseAddr;
 
         LLVM_DEBUG(
-            llvm::dbgs() << llvm::formatv(
+            dbgs() << llvm::formatv(
                 "[DebugInfoPass] MI at Trace Addr {0:x} From Entry Addr {1:x}, "
                 "Alloc Base {2:x}, DWARF offset {3:x}\n",
                 TraceAddr, EntryPointAddr, AllocBaseAddr, Offset));
@@ -364,7 +368,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
           } else {
             Scope = LinkageNameToDISP.lookup(Frame.FunctionName);
             if (!Scope) {
-              LLVM_DEBUG(llvm::dbgs()
+              LLVM_DEBUG(dbgs()
                          << "[DebugInfoPass] Function: " << Frame.FunctionName
                          << " has no DISubprogram. The InlinedAt chain "
                             "terminates early.\n");
@@ -385,7 +389,7 @@ llvm::PreservedAnalyses DebugInfoPass::run(Prototype &IP,
           }
         }
 
-        LLVM_DEBUG(llvm::dbgs() << llvm::formatv(
+        LLVM_DEBUG(dbgs() << llvm::formatv(
                        "[DebugInfoPass] MI at Trace Addr {3:x} attached to "
                        "{0}:{1}:{2}\n",
                        llvm::sys::path::filename(DILoc->getFilename()),
