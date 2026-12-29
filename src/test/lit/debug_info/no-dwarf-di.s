@@ -1,7 +1,7 @@
 // RUN: llvm-mc --triple amdgcn-amd-amdhsa -mcpu=gfx908 -filetype=obj %s -o %t.o && \
 // RUN: ld.lld -shared -o %t %t.o && \
 // RUN: luthier-llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx908 \
-// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,luthier-populate-debug-info,target(print-mir-prepare,function(machine-function(print)))' \
+// RUN:   '-passes=target(luthier-mock-load-amdgpu-code-objects),luthier-code-discovery,target(luthier-populate-debug-info,print-mir-prepare,function(machine-function(print)))' \
 // RUN:   -code-object-paths=%t \
 // RUN:   -initial-entrypoint=0:_Z5scalePffi.kd \
 // RUN:   -initial-execution-point=0:_Z5scalePffi.kd \
