@@ -116,8 +116,8 @@ isaGetTargetTriple(const ApiTableContainer<::CoreApiTable> &CoreApi,
   /// For amdgcn ISA, correctly populate the subarch as required by newer
   /// LLVM versions
   if (TT.isAMDGCN() && TT.getSubArch() == llvm::Triple::NoSubArch) {
-    llvm::Triple::SubArchType SubArch =
-        llvm::AMDGPU::getSubArchFromGPUName(IsaNameComponents[4]);
+    llvm::Triple::SubArchType SubArch = llvm::AMDGPU::getSubArchFromGPUName(
+        IsaNameComponents[4].split(':').first);
     if (SubArch != llvm::Triple::NoSubArch)
       TT.setArch(llvm::Triple::amdgpu, SubArch);
   }
