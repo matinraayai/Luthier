@@ -174,6 +174,9 @@ void LiftLaunchedKernelsTool::onPackets(
       for (llvm::ModuleAnalysisManager *M : {&TargetMAM, &IMAM}) {
         M->registerPass([&] { return llvm::MachineModuleAnalysis(MMI); });
         M->registerPass([] { return luthier::InitialEntryPointAnalysis(); });
+        M->registerPass([]() {
+          return luthier::PreviouslyDiscoveredEntryPointsAnalysis();
+        });
         M->registerPass(
             [] { return luthier::InitialExecutionPointAnalysis(); });
         M->registerPass([&] {
