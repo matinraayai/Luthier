@@ -34,14 +34,15 @@ bool MachineInstrTraceAddressAnalysis::Result::invalidate(
     llvm::MachineFunction &MF, const llvm::PreservedAnalyses &PA,
     llvm::MachineFunctionAnalysisManager::Invalidator &Inv) {
   auto PAC = PA.getChecker<MachineInstrTraceAddressAnalysis>();
-  return !PAC.preserved() && !PAC.preservedSet<llvm::AllAnalysesOn<llvm::MachineFunction>>();
+  return !PAC.preserved() &&
+         !PAC.preservedSet<llvm::AllAnalysesOn<llvm::MachineFunction>>();
 }
 
 MachineInstrTraceAddressAnalysis::Result MachineInstrTraceAddressAnalysis::run(
     llvm::MachineFunction &MF, llvm::MachineFunctionAnalysisManager &MFAM) {
   LLVM_DEBUG(
       dbgs() << "[MachineInstrTraceAddressAnalysis] Running analysis for "
-                   << MF.getName() << "\n";);
+             << MF.getName() << "\n";);
 
   MIToTraceAddr MIToTraceAddrMap;
 
@@ -59,8 +60,8 @@ MachineInstrTraceAddressAnalysis::Result MachineInstrTraceAddressAnalysis::run(
 
       MIToTraceAddrMap[&MI] = TraceAddr;
 
-      LLVM_DEBUG(dbgs()
-                 << llvm::formatv("[MachineInstrTraceAddressAnalysis] Cached "
+      LLVM_DEBUG(
+          dbgs() << llvm::formatv("[MachineInstrTraceAddressAnalysis] Cached "
                                   "MI at Trace Addr {0:x}\n",
                                   TraceAddr));
     }
