@@ -91,6 +91,7 @@ endforeach ()
 #endforeach ()
 
 add_library(LuthierToolCodeGen OBJECT
+        DebugInfoDiscoveryPass.cpp
         ToolDeviceCodeParser.cpp
         PseudoOpcodeAndRegMapper.cpp
         TargetMachineInstrMDNode.cpp

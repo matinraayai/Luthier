@@ -34,6 +34,7 @@
 #include "luthier/ToolCodeGen/Prototype.h"
 #include "luthier/ToolCodeGen/PrototypeCallGraph.h"
 // #include "luthier/ToolCodeGen/RebaseAppScratchAccessesPass.h"
+#include "luthier/ToolCodeGen/PreviouslyDiscoveredEntryPointsAnalysis.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
@@ -852,6 +853,9 @@ static int compileModule(char **argv,
     // no resolver and know nothing about the mock loader.
     M->registerPass([]() { return luthier::InitialEntryPointAnalysis(); });
     M->registerPass([]() { return luthier::InitialExecutionPointAnalysis(); });
+    /// FIXME: Correctly populate this via the mock loader pass options
+    TargetMAM.registerPass(
+        []() { return luthier::PreviouslyDiscoveredEntryPointsAnalysis(); });
     M->registerPass([]() {
       return luthier::MemoryAllocationAnalysis(std::move(
           std::make_unique<luthier::MockLoaderMemoryAccessor>(*Loader)));
