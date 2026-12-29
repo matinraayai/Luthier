@@ -18,14 +18,12 @@
 #include "luthier/LLVM/streams.h"
 #include "luthier/Object/AMDGCNObjectFile.h"
 #include "luthier/ToolCodeGen/FunctionAnnotations.h"
-#include "luthier/ToolCodeGen/MachineInstrTraceAddressAnalysis.h"
 #include "luthier/ToolCodeGen/MemoryAllocationAccessor.h"
 #include "luthier/ToolCodeGen/TargetMachineInstrMDNode.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
-#include "llvm/CodeGen/MachineFunctionAnalysisManager.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachinePassManager.h"
@@ -47,7 +45,6 @@
 #include "llvm/Support/FormatVariadic.h"
 #include <cstdint>
 #include <llvm/CodeGen/MachineFunctionAnalysis.h>
-#include <unordered_set>
 
 #define DEBUG_TYPE "luthier-debug-info-discovery"
 
@@ -283,7 +280,9 @@ DebugInfoDiscoveryPass::run(llvm::Module &TargetModule,
 
     F.setSubprogram(FuncDISP);
 
-    // PC Section to IR instrcution map for matching MIR to IR instructions
+    /// PC Section to IR instruction map for matching MIR to IR instructions
+    /// TODO: Maybe write an analysis that populates this so that other passes
+    /// can use it
     llvm::DenseMap<llvm::MDNode *, llvm::SmallVector<llvm::Instruction *>>
         PCSectionIRMap;
 
@@ -307,13 +306,6 @@ DebugInfoDiscoveryPass::run(llvm::Module &TargetModule,
 
     auto &MF = MFResult->getMF();
 
-    llvm::MachineFunctionAnalysisManager &MFAM =
-        FAM.getResult<llvm::MachineFunctionAnalysisManagerFunctionProxy>(F)
-            .getManager();
-
-    const auto &MITraceAddrMap =
-        MFAM.getResult<MachineInstrTraceAddressAnalysis>(MF).getMIToTraceMap();
-
     auto &LinkageNameToDISP = CodeObjectLinkageNameToDISP[CodeObject];
 
     llvm::DILineInfoSpecifier DILineInfoSpecifier(
@@ -324,11 +316,15 @@ DebugInfoDiscoveryPass::run(llvm::Module &TargetModule,
     for (llvm::MachineBasicBlock &MBB : MF) {
       for (llvm::MachineInstr &MI : MBB) {
 
-        uint64_t TraceAddr = MITraceAddrMap.lookup(&MI);
-
-        if (!TraceAddr) {
+        auto *MDNode = TargetMachineInstrMDNode::getInstrMDNodeIfExists(MI);
+        if (!MDNode)
           continue;
-        }
+
+        std::optional<uint64_t> TraceAddrOpt = MDNode->getTraceInstrAddress();
+        if (!TraceAddrOpt)
+          continue;
+
+        uint64_t TraceAddr = *TraceAddrOpt;
 
         // Calculate offset from code object load base
         uint64_t Offset = TraceAddr - AllocBaseAddr;
@@ -406,7 +402,7 @@ DebugInfoPrinterPass::run(llvm::Module &TargetModule,
   const MemoryAllocationAccessor &SegAccessor =
       MAM.getResult<MemoryAllocationAnalysis>(TargetModule).getAccessor();
 
-  std::unordered_set<const llvm::object::ObjectFile *> DumpedObjects;
+  llvm::SmallDenseSet<const llvm::object::ObjectFile *> DumpedObjects;
 
   OS << "=== DWARF Debug Info for Module: " << TargetModule.getName()
      << " ===\n";
